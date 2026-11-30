@@ -77,7 +77,7 @@ func TestSplitPathSegments(t *testing.T) {
 		{"/api/users/123", []string{"api", "users", "123"}},
 		{"/", nil},
 		{"", nil},
-		{"/a//b/", []string{"a", "b"}},
+		{"/a//b/", []string{"a", "", "b", ""}},
 	}
 	for _, tt := range tests {
 		got := SplitPathSegments(tt.path)

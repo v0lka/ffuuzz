@@ -18,6 +18,7 @@ const collapseMinWithPlaceholder = 2
 type trieNode struct {
 	children         map[string]*trieNode
 	observationCount int // number of distinct recordings through this node
+	collapsed        bool
 }
 
 func newTrieNode() *trieNode {
@@ -27,19 +28,76 @@ func newTrieNode() *trieNode {
 // observe walks or creates the trie path for the given segments and increments
 // observation counts. It returns the list of trie nodes traversed (excluding
 // the root).
-func (n *trieNode) observe(segments []string) {
+func (n *trieNode) observe(segments []string) int {
+	created := 0
 	cur := n
 	for _, seg := range segments {
 		cur.observationCount++
 		child, ok := cur.children[seg]
 		if !ok {
 			child = newTrieNode()
+			created++
 			cur.children[seg] = child
 		}
 		cur = child
 	}
 	// Count the leaf node itself.
 	cur.observationCount++
+	return created
+}
+
+// Resolve an inserted path after a collapse; exact surviving literals take priority.
+func (n *trieNode) observedPath(segments []string, original string) string {
+	cur := n
+	var rewritten []string
+	for i, segment := range segments {
+		child, exists := cur.children[segment]
+		if !exists {
+			if segment == "" {
+				return original
+			}
+			child, exists = cur.children[Placeholder]
+			if !exists {
+				return original
+			}
+			// A removed literal was absorbed into this placeholder by a collapse.
+			if rewritten == nil {
+				rewritten = append([]string(nil), segments...)
+			}
+			rewritten[i] = Placeholder
+		}
+		cur = child
+	}
+	if rewritten == nil {
+		return original
+	}
+	return "/" + strings.Join(rewritten, "/")
+}
+
+// Only statistical collapses route future literals through an existing placeholder.
+func (n *trieNode) capturePath(segments []string, original string) string {
+	cur := n
+	var rewritten []string
+	for i, segment := range segments {
+		child := cur.children[segment]
+		if child == nil && cur.collapsed && segment != "" {
+			child = cur.children[Placeholder]
+			if child != nil {
+				if rewritten == nil {
+					rewritten = append([]string(nil), segments...)
+				}
+				rewritten[i] = Placeholder
+			}
+		}
+		if child == nil {
+			break
+		}
+		cur = child
+	}
+	if rewritten == nil {
+		return original
+	}
+	return "/" + strings.Join(rewritten, "/")
 }
 
 // CollapseResult describes a detected collapse: the position in the path
@@ -69,7 +127,7 @@ func (n *trieNode) checkCollapseAt(prefix []string) (CollapseResult, bool) {
 	for key := range n.children {
 		if key == Placeholder {
 			hasPlaceholder = true
-		} else {
+		} else if key != "" {
 			literalCount++
 		}
 	}
@@ -81,11 +139,8 @@ func (n *trieNode) checkCollapseAt(prefix []string) (CollapseResult, bool) {
 		}, true
 	}
 
-	// Recurse into children.
+	// Existing parameter nodes can contain further independent parameter positions.
 	for key, child := range n.children {
-		if key == Placeholder {
-			continue
-		}
 		if result, ok := child.checkCollapseAt(append(prefix, key)); ok {
 			return result, true
 		}
@@ -135,13 +190,15 @@ func (n *trieNode) collapse(parentSegments []string) []string {
 	}
 
 	for key, child := range cur.children {
-		if key == Placeholder {
+		// Empty segments are slash structure, not variable parameter values.
+		if key == Placeholder || key == "" {
 			continue
 		}
 		collapsed = append(collapsed, key)
 
 		// Merge observation count and children into the placeholder node.
 		placeholder.observationCount += child.observationCount
+		placeholder.collapsed = placeholder.collapsed || child.collapsed
 		for subKey, subChild := range child.children {
 			if existing, ok := placeholder.children[subKey]; ok {
 				existing.observationCount += subChild.observationCount
@@ -155,6 +212,7 @@ func (n *trieNode) collapse(parentSegments []string) []string {
 	}
 
 	if len(collapsed) > 0 {
+		cur.collapsed = true
 		cur.children[Placeholder] = placeholder
 	}
 
@@ -163,6 +221,7 @@ func (n *trieNode) collapse(parentSegments []string) []string {
 
 // mergeChildren recursively merges src's children into dst.
 func mergeChildren(dst, src *trieNode) {
+	dst.collapsed = dst.collapsed || src.collapsed
 	for key, srcChild := range src.children {
 		if dstChild, ok := dst.children[key]; ok {
 			dstChild.observationCount += srcChild.observationCount
@@ -194,4 +253,24 @@ func collapsedPatterns(parentSegments, collapsedKeys []string) (sourcePatterns [
 
 	targetPattern = parentPath + Placeholder
 	return sourcePatterns, targetPattern
+}
+
+// Preflight allocation without modifying observation counts or the trie.
+func (n *trieNode) missingNodes(segments []string) int {
+	for i, segment := range segments {
+		next := n.children[segment]
+		if next == nil {
+			return len(segments) - i
+		}
+		n = next
+	}
+	return 0
+}
+
+func (n *trieNode) nodeCount() int {
+	count := 1
+	for _, child := range n.children {
+		count += child.nodeCount()
+	}
+	return count
 }

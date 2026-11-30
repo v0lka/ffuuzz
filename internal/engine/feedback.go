@@ -1,8 +1,9 @@
 package engine
 
 import (
-	"crypto/sha256"
-	"fmt"
+	"encoding/json"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -20,6 +21,7 @@ type seedStats struct {
 	interest    float64
 	statusCodes map[int]int    // seen status → count
 	errorSigs   map[string]int // error body signature → count
+	shapeSigs   map[string]int // endpoint-scoped response shapes
 	lastSeen    time.Time
 }
 
@@ -30,46 +32,12 @@ func NewSeedInterestTracker() *SeedInterestTracker {
 	}
 }
 
-// RecordResponse records a replay result for a seed. Returns the interest
-// increment applied (0 if no novelty found).
-//
-// Scoring:
-//   - novel status code (not previously seen): +2.0
-//   - novel error signature: +3.0
-//   - total is bounded per call
-func (t *SeedInterestTracker) RecordResponse(seedID string, statusCode int, errorBody string) float64 {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	stats := t.ensureSeed(seedID)
-	var increment float64
-
-	// Novel status code?
-	if _, seen := stats.statusCodes[statusCode]; !seen {
-		stats.statusCodes[statusCode] = 1
-		increment += 2.0
-	}
-
-	// Novel error body signature?
-	if errorBody != "" {
-		sig := errorSignature(errorBody)
-		if _, seen := stats.errorSigs[sig]; !seen {
-			stats.errorSigs[sig] = 1
-			increment += 3.0
-		}
-	}
-
-	stats.interest += increment
-	stats.lastSeen = time.Now()
-	return increment
-}
-
 // RecordFinding boosts interest for a seed that produced a finding.
 func (t *SeedInterestTracker) RecordFinding(seedID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	stats := t.ensureSeed(seedID)
-	stats.interest += 5.0
+	stats.interest = min(64, stats.interest+5)
 	stats.lastSeen = time.Now()
 }
 
@@ -118,21 +86,52 @@ func (t *SeedInterestTracker) ensureSeed(seedID string) *seedStats {
 	stats := &seedStats{
 		statusCodes: make(map[int]int),
 		errorSigs:   make(map[string]int),
+		shapeSigs:   make(map[string]int),
 	}
 	t.scores[seedID] = stats
 	return stats
 }
 
-// errorSignature creates a truncated hash of an error body for dedup.
+// Error novelty ignores volatile identifiers and echoed quoted inputs.
 func errorSignature(body string) string {
-	if len(body) == 0 {
+	if len(body) == 0 || len(body) > maxNoveltyBody {
 		return ""
 	}
-	// Use first 512 bytes for the signature
-	sample := body
-	if len(sample) > 512 {
-		sample = sample[:512]
+	var object map[string]any
+	if json.Unmarshal([]byte(body), &object) == nil && object != nil {
+		// Keep only diagnostic fields; changing user data is not a new error.
+		selected := make(map[string]string)
+		var visit func(map[string]any, string, int)
+		visit = func(obj map[string]any, path string, depth int) {
+			if depth > 8 || len(selected) >= 64 {
+				return
+			}
+			keys := make([]string, 0, len(obj))
+			for key := range obj {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+			for _, key := range keys {
+				value := obj[key]
+				if nested, ok := value.(map[string]any); ok {
+					visit(nested, path+key+"/", depth+1)
+					continue
+				}
+				switch strings.ToLower(key) {
+				case "error", "message", "code", "type", "exception", "detail", "reason":
+					if text, ok := value.(string); ok && len(selected) < 64 {
+						selected[path+key] = noveltyVolatile.ReplaceAllString(noveltyQuoted.ReplaceAllString(text, "<value>"), "#")
+					}
+				}
+			}
+		}
+		visit(object, "", 0)
+		if len(selected) == 0 {
+			return ""
+		}
+		data, _ := json.Marshal(selected)
+		return noveltyDigest(string(data))
 	}
-	h := sha256.Sum256([]byte(sample))
-	return fmt.Sprintf("%x", h[:8])
+	text := noveltyVolatile.ReplaceAllString(noveltyQuoted.ReplaceAllString(body, "<value>"), "#")
+	return noveltyDigest(strings.Join(strings.Fields(text), " "))
 }

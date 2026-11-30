@@ -1,137 +1,35 @@
-# Anomaly Detection
+# Anomaly detection
 
-## Overview
+HTTP detectors evaluate individual replay exchanges and return candidate findings. The engine supplies replay provenance and, for comparative checks, fresh observations of the original request with the same preparation prefix. Triage confirms eligible candidates separately.
 
-Detects abnormal HTTP responses during fuzzing. Four pluggable detectors are composed via `MultiDetector`, each checking a different class of anomaly (timeout, server error, latency regression, regex match on body). Detection is stateless per exchange — each mutated request/response is evaluated independently.
+## HTTP detectors
 
-## Key Files
+[`NewMultiDetector`](../../internal/anomaly/detector.go) always registers the timeout detector. Campaign settings in `model.AnomalyConfig` enable the other checks.
 
-| File | Role |
-|------|------|
-| `internal/anomaly/detector.go` | `Detector` interface, `AnomalyHit`/`BaselineEntry` types, 4 detector implementations, `MultiDetector` |
+| Detector | Setting | Candidate evidence |
+|---|---|---|
+| Timeout | Always enabled | A sent request timed out while waiting for response headers or body. Cancellation and pre-send failures are excluded. |
+| Server error | `Detect5xx` | A complete 5xx response. The recorded status is advisory. |
+| Latency | `LatencyMultiplier` greater than 1 | A complete response exceeds the baseline multiplier, minimum latency and minimum delta thresholds. |
+| Regex | `RegexPatterns` | A nonempty pattern match in a complete response body, absent from any available fresh controls. |
+| Status code change | `DetectStatusCodeChanges` | The candidate changes the stable status observed in controls. |
+| Response size | `DetectResponseSize` | The candidate body size differs sufficiently from the controls. |
+| Header change | `DetectHeaderChanges` | A selected response header changes relative to controls. |
+| Response diff | `DetectDiff` | A supported response comparison finds a material difference from controls. |
+| Connection reset | `DetectConnectionResets` | A sent request encounters a connection reset in a supported phase. |
+| Open redirect | `DetectRedirects` | The candidate redirects to a different origin supplied by changed input and absent from the controls. |
+| Reflection | `DetectReflections` | Mutated input appears in the candidate response under the reflection rule. |
 
-## Core Types
+## Evidence boundaries
 
-```go
-// AnomalyHit represents a detected anomaly from a single exchange.
-type AnomalyHit struct {
-    Type       model.FindingType
-    Method     string
-    Endpoint   string
-    Details    model.FindingDetails
-    Exchange   model.Exchange
-    ResultBody []byte
-}
+- Detectors consume `model.ExchangeResult` and return `AnomalyHit` values. The engine attaches the affected exchange, mutation context and control session.
+- A complete response has a valid HTTP status, a sent request, a captured body within limits and no replay or context error. Individual rules check the evidence they require. For example, regex skips truncated bodies, and several comparison rules require at least three usable controls.
+- A saved recording supplies inputs and historical metadata. `LiveBaseline` uses fresh, complete controls on the current target. The server-error detector can flag a 5xx even when the recording had a 5xx. Controlled confirmation decides whether the mutation introduced it.
+- Campaign validation rejects invalid regex patterns. Detector construction compiles the patterns once per detector instance.
+- Isolation Forest, embeddings and gRPC comparisons have separate execution paths. A detector hit is distinct from a confirmed finding.
 
-// BaselineEntry holds per-endpoint baseline data.
-type BaselineEntry struct {
-    Method     string
-    Endpoint   string
-    P50Ms      int64
-    StatusCode int
-}
+## Related
 
-// Detector checks a replay result against baseline for anomalies.
-type Detector interface {
-    Detect(ex model.Exchange, result replayer.ExchangeResult,
-           baseline *BaselineEntry, cfg model.AnomalyConfig) []AnomalyHit
-}
-```
-
-## Detectors
-
-### TimeoutDetector
-Flags exchanges that exceeded the request timeout. Checks `result.Err` for network timeout errors (including `os.ErrDeadlineExceeded`). Produces `FindingTimeout` hits.
-
-### ServerErrorDetector
-Flags exchanges that returned HTTP 5xx status codes. Respects `cfg.Detect5xx` flag. Skips results where the baseline was already a 5xx (to avoid flagging endpoints that always 500). Produces `FindingServerError` hits.
-
-### LatencyDetector
-Flags exchanges where duration exceeded `baseline.P50Ms * cfg.LatencyMultiplier`. Requires both a non-nil baseline and a non-zero multiplier. Produces `FindingLatencyRegression` hits.
-
-### RegexDetector
-Flags exchanges where the response body matches any pattern in `cfg.RegexPatterns`. Performs regex matching on the decoded response body string. Produces `FindingRegexMatch` hits.
-
-### MultiDetector
-Created via `NewMultiDetector(cfg, logger)`. Composes all four detectors. `Detect()` calls each detector in sequence and concatenates results:
-
-```go
-func NewMultiDetector(cfg model.AnomalyConfig, logger zerolog.Logger) Detector {
-    detectors := []Detector{
-        &TimeoutDetector{},
-    }
-    if cfg.Detect5xx {
-        detectors = append(detectors, &ServerErrorDetector{})
-    }
-    if cfg.LatencyMultiplier > 0 {
-        detectors = append(detectors, &LatencyDetector{})
-    }
-    if len(cfg.RegexPatterns) > 0 {
-        detectors = append(detectors, &RegexDetector{patterns: compilePatterns(cfg.RegexPatterns)})
-    }
-    return &multiDetector{detectors: detectors, logger: logger}
-}
-```
-
-With a zero-value `AnomalyConfig`, only `TimeoutDetector` is active. This ensures the engine always has at least one detector.
-
-## Flow
-
-```
-Worker calls detector.Detect(ex, result, baseline, cfg)
-    │
-    ▼
-MultiDetector iterates over active detectors:
-    │
-    ├── TimeoutDetector.Detect()
-    │   └─ isTimeoutError(result.Err)?
-    │       ├─ YES → []AnomalyHit{FindingTimeout}
-    │       └─ NO  → nil
-    │
-    ├── ServerErrorDetector.Detect()  (if Detect5xx enabled)
-    │   └─ result.StatusCode >= 500 && baseline not 5xx?
-    │       ├─ YES → []AnomalyHit{FindingServerError}
-    │       └─ NO  → nil
-    │
-    ├── LatencyDetector.Detect()  (if LatencyMultiplier > 0)
-    │   └─ result.DurationMs > baseline.P50Ms * multiplier?
-    │       ├─ YES → []AnomalyHit{FindingLatencyRegression}
-    │       └─ NO  → nil
-    │
-    └── RegexDetector.Detect()  (if patterns configured)
-        └─ any regex matches response body?
-            ├─ YES → []AnomalyHit{FindingRegexMatch} (per match)
-            └─ NO  → nil
-
-    → concatenated []AnomalyHit returned to Worker
-```
-
-## Invariants
-
-- Every `MultiDetector` always includes `TimeoutDetector`. It is the only detector that cannot be disabled.
-- `ServerErrorDetector` skips hits when the baseline status was also ≥500. This prevents flagging endpoints that normally return 5xx.
-- `LatencyDetector` requires both a non-nil `BaselineEntry` and `LatencyMultiplier > 0`. Without either, it is not composed into `MultiDetector`.
-- `RegexDetector` compiles patterns once in `NewMultiDetector`. Bad patterns log a warning and are skipped at startup, not at detection time.
-- Detection is always called per-exchange, not batched. Each `Detect()` call receives exactly one `ExchangeResult`.
-
-## Dependencies
-
-| Package | Used for |
-|---------|----------|
-| `internal/model` | `FindingType`, `FindingDetails`, `AnomalyConfig`, `Exchange` |
-| `internal/replayer` | `ExchangeResult` (replay output type) |
-
-## Edge Cases
-
-- **Replay error (non-timeout)**: Only `TimeoutDetector` checks `result.Err`. Other detectors return nil for errored results.
-- **Nil baseline**: `LatencyDetector` skips. `ServerErrorDetector` treats nil baseline as "no previous 5xx" (will flag 5xx responses).
-- **Empty regex patterns**: `RegexDetector` is not composed into `MultiDetector`, so its `Detect()` is never called.
-- **Truncated body**: Regex matching works on the truncated body. The detector does not know or care that the body was truncated.
-
-## Configuration
-
-| Config field | Type | Default | Effect |
-|---|---|---|---|
-| `AnomalyConfig.Detect5xx` | bool | false | Enables `ServerErrorDetector` |
-| `AnomalyConfig.LatencyMultiplier` | float64 | 0 | Enables `LatencyDetector` with multiplier threshold |
-| `AnomalyConfig.RegexPatterns` | []string | nil | Enables `RegexDetector` with these patterns |
+- [Controlled confirmation and minimization](triage.md)
+- [Formal response detectors](../../internal/anomaly/formal.go), [response diff](../../internal/anomaly/diff.go) and [transport and input detectors](../../internal/anomaly/transport_input.go)
+- [Replay and result ownership](../contracts/engine-replayer.md)

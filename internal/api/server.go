@@ -4,120 +4,192 @@ package api
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io/fs"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog"
 
-	"ffuuzz/internal/engine"
+	"ffuuzz/internal/config"
 	"ffuuzz/internal/httputil"
 	"ffuuzz/internal/metrics"
 	"ffuuzz/internal/model"
-	"ffuuzz/internal/triage"
+	"ffuuzz/internal/operations"
+	"ffuuzz/internal/privatetemp"
+	"ffuuzz/internal/settings"
 )
 
 // RecordingStore defines the recording operations needed by the API.
 type RecordingStore interface {
-	GetByID(ctx context.Context, id string, includeEntries bool, maxBodyBytes int) (*model.RecordingSession, error)
-	GetByIDs(ctx context.Context, ids []string) ([]model.RecordingSession, error)
-	Upsert(ctx context.Context, sess model.RecordingSession) (bool, error)
-	List(ctx context.Context, limit, offset int, hostFilter, pathPrefix string) ([]model.RecordingSession, error)
-	ListAll(ctx context.Context, hostFilter, pathPrefix string) ([]model.RecordingSession, error)
-	Delete(ctx context.Context, id string) (bool, error)
-	IsUsedByActiveCampaign(ctx context.Context, id string) (bool, error)
-	GetTree(ctx context.Context) ([]model.TreeEntry, error)
-	DeleteByPrefix(ctx context.Context, scheme, host string, port int, pathPrefix string) (int64, error)
+	operations.RecordingStore
+	operations.RecordingCatalog
+}
+
+// Catalog reads use an explicit projection without command capabilities.
+type campaignCatalogReader interface {
+	List(context.Context, string, int, int) ([]model.Campaign, error)
 }
 
 // CampaignStore defines the campaign operations needed by the API.
 type CampaignStore interface {
-	GetByID(ctx context.Context, id string) (*model.Campaign, error)
-	Create(ctx context.Context, c model.Campaign) error
-	CreateWithFilter(ctx context.Context, c model.Campaign, scheme, host string, port int, pathPrefix string) (int, error)
+	operations.CampaignStore
+	operations.CampaignFilterCreator
+	operations.CampaignEditor
 	List(ctx context.Context, statusFilter string, limit, offset int) ([]model.Campaign, error)
-	AddRecordingsByFilter(ctx context.Context, campaignID, scheme, host string, port int, pathPrefix string) (int, error)
-	Update(ctx context.Context, c model.Campaign) error
 }
 
 // FindingStore defines the finding operations needed by the API.
-type FindingStore interface {
-	ListAll(ctx context.Context, campaignID, typeFilter, statusFilter string, since *time.Time, limit, offset int) ([]model.Finding, error)
-	GetByID(ctx context.Context, id string) (*model.Finding, error)
-	UpdateReproduceStatus(ctx context.Context, id, status string, runs int) error
-	UpdateFindingGroup(ctx context.Context, id, groupID string) error
-	UpdateLLMAnalysis(ctx context.Context, id string, analysisJSON []byte) error
-	CountByType(ctx context.Context, campaignID string) (map[model.FindingType]int, error)
-}
-
-// ArtifactStore defines the artifact operations needed by the API.
-type ArtifactStore interface {
-	GetByFindingID(ctx context.Context, findingID string) (*model.Artifact, error)
-}
+type FindingStore = operations.FindingStore
 
 // HealthChecker provides database health checking.
 type HealthChecker interface {
 	Ping(ctx context.Context) error
 }
 
+// CaptureStatusReader is a read-only process-local projection of live recording.
+type CaptureStatusReader interface{ CaptureStatus() model.CaptureStatus }
+
 // Server wraps a Gin engine and all dependencies needed by API handlers.
 type Server struct {
-	router      *gin.Engine
-	httpServer  *http.Server
-	recordings  RecordingStore
-	campaigns   CampaignStore
-	findings    FindingStore
-	artifacts   ArtifactStore
-	engine      *engine.Engine
-	health      HealthChecker
-	llmTriager  *triage.LLMTriager
-	artifactDir string
-	webFS       fs.FS
-	logger      zerolog.Logger
-	envPath     string // path to .env file for config API
+	build           *model.BuildInfo
+	exports         *privatetemp.Pool
+	streamSlots     chan struct{}
+	streamCtx       context.Context
+	cancelStreams   context.CancelFunc
+	router          *gin.Engine
+	httpServer      *http.Server
+	pending         httputil.PendingConnections
+	accessErr       error
+	desktopRequests atomic.Int64
+	recordingCounts summaryCounter
+	campaignCatalog campaignCatalogReader
+	campaignCounts  campaignSummaryCounter
+	findingCounts   summaryCounter
+	analysisCounts  analysisSummaryCounter
+	findingTimeline findingTimelineReader
+	baselines       BaselineReader
+	health          HealthChecker
+	webFS           fs.FS
+	logger          zerolog.Logger
+	settings        *settings.Service
+	localModel      LocalModelService
+	embeddingModel  LocalModelService
+	metrics         prometheus.Gatherer
+
+	analysisOps       analysisOps
+	backendsOps       backendsOps
+	campaignCommands  campaignCommands
+	campaignQueries   campaignQueries
+	crawlOps          crawlOps
+	browserCaptureOps browserCaptureOps
+	findingOps        findingOps
+	gRPCOps           gRPCOps
+	jobsOps           jobsOps
+	learningOps       learningOps
+	recordingOps      recordingOps
+	reportOps         reportOps
+	autopilot         AutopilotWorkspace
+	capture           CaptureStatusReader
+	dashboard         DashboardSummaryReader
 }
 
 // ServerConfig bundles all dependencies for the API server.
 type ServerConfig struct {
-	Addr        string
-	Recordings  RecordingStore
-	Campaigns   CampaignStore
-	Findings    FindingStore
-	Artifacts   ArtifactStore
-	Engine      *engine.Engine
-	Health      HealthChecker
-	LLMTriager  *triage.LLMTriager
-	ArtifactDir string
-	WebFS       fs.FS // Embedded SPA assets (nil = SPA disabled)
-	Logger      zerolog.Logger
-	EnvPath     string // path to .env file
+	Build          *model.BuildInfo
+	TLS            *tls.Config
+	Exports        *privatetemp.Pool
+	Addr           string
+	Recordings     RecordingStore
+	Campaigns      CampaignStore
+	Findings       FindingStore
+	Baselines      BaselineReader
+	Health         HealthChecker
+	WebFS          fs.FS // Embedded SPA assets (nil = SPA disabled)
+	Logger         zerolog.Logger
+	Settings       *settings.Service
+	LocalModel     LocalModelService
+	EmbeddingModel LocalModelService
+	Operations     *operations.Service
+	MCPHandler     http.Handler
+	APIToken       string
+	APIOrigins     []string
+	Desktop        bool // Native host selects a pinned local origin and resource policy.
+	Dashboard      DashboardSummaryReader
+	Capture        CaptureStatusReader
+	Metrics        prometheus.Gatherer
+	Autopilot      AutopilotWorkspace
 }
 
 // NewServer creates a fully configured Gin-based API server.
-func NewServer(cfg ServerConfig) *Server {
+func NewServer(cfg ServerConfig) (*Server, error) {
+	// CLI owns the shared application service used by both REST and MCP.
+	if cfg.Settings == nil {
+		return nil, errors.New("API settings service is required")
+	}
+	if cfg.Operations == nil {
+		return nil, errors.New("API operations service is required")
+	}
+	if cfg.Health == nil {
+		return nil, errors.New("API health checker is required")
+	}
+	if cfg.Exports == nil {
+		cfg.Exports = privatetemp.NewPool(4, 256<<20, 64<<20)
+	}
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
 	router.Use(gin.Recovery())
 
 	s := &Server{
-		router:      router,
-		recordings:  cfg.Recordings,
-		campaigns:   cfg.Campaigns,
-		findings:    cfg.Findings,
-		artifacts:   cfg.Artifacts,
-		engine:      cfg.Engine,
-		health:      cfg.Health,
-		llmTriager:  cfg.LLMTriager,
-		artifactDir: cfg.ArtifactDir,
-		webFS:       cfg.WebFS,
-		logger:      cfg.Logger,
-		envPath:     cfg.EnvPath,
+		build:           model.CopyBuildInfo(cfg.Build),
+		router:          router,
+		exports:         cfg.Exports,
+		streamSlots:     make(chan struct{}, 64),
+		campaignCatalog: cfg.Campaigns,
+
+		baselines:      cfg.Baselines,
+		health:         cfg.Health,
+		webFS:          cfg.WebFS,
+		logger:         cfg.Logger,
+		settings:       cfg.Settings,
+		localModel:     cfg.LocalModel,
+		embeddingModel: cfg.EmbeddingModel,
+		dashboard:      cfg.Dashboard,
+		capture:        cfg.Capture,
+		metrics:        cfg.Metrics,
+		autopilot:      cfg.Autopilot,
 	}
+	// The composition root supplies storage-backed metrics for the active database.
+	if s.metrics == nil {
+		s.metrics = metrics.Registry()
+	}
+	s.recordingCounts, _ = cfg.Recordings.(summaryCounter)
+	s.campaignCounts, _ = cfg.Campaigns.(campaignSummaryCounter)
+	s.findingCounts, _ = cfg.Findings.(summaryCounter)
+	s.analysisCounts, _ = cfg.Findings.(analysisSummaryCounter)
+	s.findingTimeline, _ = cfg.Findings.(findingTimelineReader)
+	s.streamCtx, s.cancelStreams = context.WithCancel(context.Background())
+	// Resolve each handler family's narrow capability once at construction.
+	s.analysisOps = cfg.Operations
+	s.backendsOps = cfg.Operations
+	s.campaignCommands = cfg.Operations
+	s.campaignQueries = cfg.Operations
+	s.crawlOps = cfg.Operations
+	s.browserCaptureOps = cfg.Operations
+	s.findingOps = cfg.Operations
+	s.gRPCOps = cfg.Operations
+	s.jobsOps = cfg.Operations
+	s.learningOps = cfg.Operations
+	s.recordingOps = cfg.Operations
+	s.reportOps = cfg.Operations
 
 	// Middleware: X-Request-ID injection + request logging
 	router.Use(s.requestIDMiddleware())
@@ -126,45 +198,12 @@ func NewServer(cfg ServerConfig) *Server {
 	// Health & metrics
 	router.GET("/healthz", s.healthz)
 	router.GET("/metrics", s.metricsHandler())
-
-	// API v1 routes
-	v1 := router.Group("/api/v1")
-	{
-		// Recordings
-		v1.POST("/recordings/import", s.importRecordings)
-		v1.GET("/recordings/tree", s.getRecordingsTree)
-		v1.GET("/recordings/export", s.exportRecordings)
-		v1.GET("/recordings", s.listRecordings)
-		v1.GET("/recordings/:id", s.getRecording)
-		v1.DELETE("/recordings/by-prefix", s.deleteRecordingsByPrefix)
-		v1.DELETE("/recordings/:id", s.deleteRecording)
-
-		// Campaigns
-		v1.POST("/campaigns/quick", s.quickCreateCampaign)
-		v1.POST("/campaigns", s.createCampaign)
-		v1.GET("/campaigns", s.listCampaigns)
-		v1.GET("/campaigns/:id", s.getCampaign)
-		v1.GET("/campaigns/:id/stats", s.getCampaignStats)
-		v1.GET("/campaigns/:id/findings", s.getCampaignFindings)
-		v1.GET("/campaigns/:id/config", s.getCampaignConfig)
-		v1.GET("/campaigns/:id/stream", s.streamCampaignStats)
-		v1.POST("/campaigns/:id/start", s.startCampaign)
-		v1.POST("/campaigns/:id/stop", s.stopCampaign)
-		v1.POST("/campaigns/:id/recordings", s.addRecordingsToCampaign)
-		v1.POST("/campaigns/:id/analyze", s.analyzeCampaign)
-		v1.POST("/campaigns/:id", s.editCampaign)
-
-		// Findings
-		v1.GET("/findings", s.listFindings)
-		v1.GET("/findings/:id", s.getFinding)
-		v1.GET("/findings/:id/artifact", s.getFindingArtifact)
-		v1.POST("/findings/:id/reproduce", s.reproduceFinding)
-		v1.POST("/findings/:id/analyze", s.analyzeFinding)
-
-		// Configuration
-		v1.GET("/config", s.getConfig)
-		v1.PUT("/config", s.updateConfig)
+	if cfg.MCPHandler != nil {
+		router.Any("/mcp", gin.WrapH(cfg.MCPHandler))
 	}
+
+	// Control routes and wire metadata share one declaration catalog.
+	s.registerControlRoutes(router.Group("/api/v1"))
 
 	// Root redirect → SPA
 	router.GET("/", func(c *gin.Context) {
@@ -174,22 +213,48 @@ func NewServer(cfg ServerConfig) *Server {
 	// Embedded SPA
 	router.GET("/ui/*filepath", s.spaHandler)
 
-	s.httpServer = &http.Server{
+	accessHandler, accessErr := controlAccess(router, cfg)
+	s.accessErr = accessErr
+	if cfg.Desktop {
+		accessHandler = s.desktopHandler(accessHandler)
+	}
+	// Never mutate a caller-owned TLS configuration.
+	var listenerTLS *tls.Config
+	if cfg.TLS != nil {
+		listenerTLS = cfg.TLS.Clone()
+		listenerTLS.MinVersion = max(listenerTLS.MinVersion, tls.VersionTLS12)
+	}
+	s.httpServer = &http.Server{TLSConfig: listenerTLS,
 		Addr:              cfg.Addr,
-		Handler:           router,
+		ConnState:         s.pending.Track,
+		Handler:           limitResponseWrites(limitReadExecution(limitRequestBodies(accessHandler, requestBodyTimeout), 30*time.Second), 31*time.Second),
 		ReadHeaderTimeout: 10 * time.Second,
+		// Expire unused keep-alive connections without limiting active progress streams.
+		IdleTimeout: 60 * time.Second,
 	}
 
-	return s
+	return s, nil
 }
 
 // ListenAndServe starts the API server.
 func (s *Server) ListenAndServe() error {
+	if s.accessErr != nil {
+		return s.accessErr
+	}
+	if s.httpServer.TLSConfig != nil {
+		return s.httpServer.ListenAndServeTLS("", "")
+	}
+	host, _, _ := net.SplitHostPort(s.httpServer.Addr)
+	if !config.LocalAPIHost(host) {
+		return errors.New("network API requires TLS")
+	}
 	return s.httpServer.ListenAndServe()
 }
 
 // Shutdown gracefully shuts down the API server.
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.cancelStreams()
+	s.pending.StopAdmission()
 	return s.httpServer.Shutdown(ctx)
 }
 
@@ -231,7 +296,8 @@ func (s *Server) healthz(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"status":  status,
 			"db":      dbStatus,
-			"version": "0.1.0",
+			"version": s.buildVersion(),
+			"build":   s.build,
 			"time":    time.Now().UTC().Format(time.RFC3339),
 		})
 		return
@@ -240,7 +306,8 @@ func (s *Server) healthz(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"status":  status,
 		"db":      dbStatus,
-		"version": "0.1.0",
+		"version": s.buildVersion(),
+		"build":   s.build,
 		"time":    time.Now().UTC().Format(time.RFC3339),
 	})
 }
@@ -264,7 +331,7 @@ func classifyDBError(err error) string {
 }
 
 func (s *Server) metricsHandler() gin.HandlerFunc {
-	h := promhttp.HandlerFor(metrics.Registry(), promhttp.HandlerOpts{})
+	h := promhttp.HandlerFor(s.metrics, promhttp.HandlerOpts{})
 	return func(c *gin.Context) {
 		h.ServeHTTP(c.Writer, c.Request)
 	}
@@ -273,62 +340,61 @@ func (s *Server) metricsHandler() gin.HandlerFunc {
 func errorResponse(c *gin.Context, status int, code, message string) {
 	reqID, _ := c.Get("request_id")
 	rid, _ := reqID.(string)
-	c.JSON(status, gin.H{
-		"error":      code,
-		"message":    message,
-		"request_id": rid,
-	})
+	c.JSON(status, errorView{Error: code, Message: message, RequestID: rid})
 }
 
 // internalError logs the real error and returns a generic message to the client.
 func (s *Server) internalError(c *gin.Context, code string, err error) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		s.operationError(c, err)
+		return
+	}
+	if public := operations.PublicError(err); public.Code == "STORAGE_LIMIT" {
+		s.operationError(c, err)
+		return
+	}
 	reqID, _ := c.Get("request_id")
 	rid, _ := reqID.(string)
 	s.logger.Error().Err(err).Str("request_id", rid).Str("error_code", code).Msg("internal error")
-	c.JSON(http.StatusInternalServerError, gin.H{
-		"error":      code,
-		"message":    "internal server error",
-		"request_id": rid,
-	})
+	c.JSON(http.StatusInternalServerError, errorView{Error: code, Message: "internal server error", RequestID: rid})
 }
 
 // parsePagination extracts limit and offset query parameters with defaults (50, 0).
 // If parsing fails, defaults are used and a warning is logged.
-// Limit is capped at 50 to prevent OOM attacks.
-func (s *Server) parsePagination(c *gin.Context) (limit, offset int) {
-	limit, err := strconv.Atoi(c.DefaultQuery("limit", "50"))
+// Upper bounds retain legacy clamping; negative values fail shared validation.
+func (s *Server) parsePagination(c *gin.Context) (limit, offset int, ok bool) {
+	limit, err := strconv.Atoi(c.DefaultQuery("limit", strconv.Itoa(operations.DefaultPageSize)))
 	if err != nil {
 		s.logger.Warn().Err(err).Str("param", "limit").Msg("invalid pagination parameter, using default")
-		limit = 50
+		limit = operations.DefaultPageSize
 	}
-	if limit > 50 {
+	if limit == 0 {
+		limit = operations.DefaultPageSize
+	}
+	if limit > operations.MaxPageSize {
 		s.logger.Warn().Int("limit", limit).Msg("pagination limit exceeds maximum, capping at 50")
-		limit = 50
+		limit = operations.MaxPageSize
 	}
 	offset, err = strconv.Atoi(c.DefaultQuery("offset", "0"))
 	if err != nil {
 		s.logger.Warn().Err(err).Str("param", "offset").Msg("invalid pagination parameter, using default")
 		offset = 0
 	}
-	const maxOffset = 1_000_000
+	const maxOffset = operations.MaxPageOffset
 	if offset > maxOffset {
 		s.logger.Warn().Int("offset", offset).Msg("pagination offset exceeds maximum, capping at 1000000")
 		offset = maxOffset
 	}
-	return limit, offset
+	if err := operations.ValidatePage(limit, offset); err != nil {
+		s.operationError(c, err)
+		return 0, 0, false
+	}
+	return limit, offset, true
 }
 
-// parseSinceParam extracts the "since" query parameter as an RFC3339 time.
-// Returns (nil, nil) if the parameter is not present.
-// Returns (nil, error) if the parameter is present but has invalid format.
-func parseSinceParam(c *gin.Context) (*time.Time, error) {
-	sinceStr := c.Query("since")
-	if sinceStr == "" {
-		return nil, nil
+func (s *Server) buildVersion() string {
+	if s.build != nil {
+		return s.build.Release
 	}
-	t, err := time.Parse(time.RFC3339, sinceStr)
-	if err != nil {
-		return nil, err
-	}
-	return &t, nil
+	return "dev"
 }

@@ -19,8 +19,18 @@ export function HeadersTable({ headers }: Props) {
                 <tbody>
                     {Object.entries(headers).map(([name, values]) => (
                         <tr key={name} className="border-b border-base-300/50">
-                            <td className="font-mono text-xs py-1 px-2 align-top" style={{ wordBreak: "break-all", whiteSpace: "normal" }}>{name}</td>
-                            <td className="font-mono text-xs py-1 px-2 align-top" style={{ wordBreak: "break-all", whiteSpace: "normal" }}>{values.join(", ")}</td>
+                            <td
+                                className="font-mono text-xs py-1 px-2 align-top"
+                                style={{ wordBreak: "break-all", whiteSpace: "normal" }}
+                            >
+                                {name}
+                            </td>
+                            <td
+                                className="font-mono text-xs py-1 px-2 align-top"
+                                style={{ wordBreak: "break-all", whiteSpace: "normal" }}
+                            >
+                                {values.join(", ")}
+                            </td>
                         </tr>
                     ))}
                 </tbody>

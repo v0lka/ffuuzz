@@ -4,12 +4,23 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 
 const ROUTE = { initialEntries: ["/ui"] };
 
-// ---------------------------------------------------------------------------
 // ConfirmDialog
-// ---------------------------------------------------------------------------
 
 describe("ConfirmDialog", () => {
-    // ── 1. Title & message ─────────────────────────────────────
+    it("opens natively, routes Escape through cancellation and restores the invoking control", () => {
+        const trigger = document.createElement("button");
+        document.body.append(trigger); trigger.focus();
+        const onCancel = vi.fn(), onConfirm = vi.fn();
+        const view = render(<ConfirmDialog title="Remove item" message="Proceed?" onCancel={onCancel} onConfirm={onConfirm} />, ROUTE);
+        const dialog = screen.getByRole("dialog", { name: "Remove item" });
+        expect(dialog).toHaveAttribute("open");
+        expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
+        const cancel = new Event("cancel", { cancelable: true });
+        fireEvent(dialog, cancel);
+        expect(cancel.defaultPrevented).toBe(true);
+        expect(onCancel).toHaveBeenCalledOnce(); expect(onConfirm).not.toHaveBeenCalled();
+        view.unmount(); expect(trigger).toHaveFocus(); trigger.remove();
+    });
 
     it("renders title and message", () => {
         render(
@@ -28,7 +39,6 @@ describe("ConfirmDialog", () => {
         ).toBeInTheDocument();
     });
 
-    // ── 2. Default confirm label ───────────────────────────────
 
     it('renders default "Confirm" button label when confirmLabel not provided', () => {
         render(
@@ -44,7 +54,6 @@ describe("ConfirmDialog", () => {
         expect(screen.getByText("Confirm")).toBeInTheDocument();
     });
 
-    // ── 3. Custom confirm label ────────────────────────────────
 
     it("renders custom confirm button label when provided", () => {
         render(
@@ -61,7 +70,6 @@ describe("ConfirmDialog", () => {
         expect(screen.getByText("Delete")).toBeInTheDocument();
     });
 
-    // ── 4. Cancel calls onCancel ───────────────────────────────
 
     it("clicking Cancel calls onCancel", async () => {
         const onCancel = vi.fn();
@@ -80,7 +88,6 @@ describe("ConfirmDialog", () => {
         expect(onCancel).toHaveBeenCalledTimes(1);
     });
 
-    // ── 5. Confirm calls onConfirm ─────────────────────────────
 
     it("clicking Confirm calls onConfirm", async () => {
         const onConfirm = vi.fn();
@@ -99,7 +106,6 @@ describe("ConfirmDialog", () => {
         expect(onConfirm).toHaveBeenCalledTimes(1);
     });
 
-    // ── 6. Backdrop calls onCancel ─────────────────────────────
 
     it("clicking backdrop calls onCancel", () => {
         const onCancel = vi.fn();

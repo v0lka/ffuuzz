@@ -2,204 +2,203 @@ package cli
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"flag"
+	"io"
 	"io/fs"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 
-	"ffuuzz/internal/api"
+	"ffuuzz/internal/app"
 	"ffuuzz/internal/config"
-	"ffuuzz/internal/corpus"
-	"ffuuzz/internal/db"
-	"ffuuzz/internal/endpoint"
 	"ffuuzz/internal/engine"
-	"ffuuzz/internal/llm"
+	"ffuuzz/internal/localdb"
 	"ffuuzz/internal/logging"
 	"ffuuzz/internal/mitm"
-	"ffuuzz/internal/model"
-	"ffuuzz/internal/recorder"
-	"ffuuzz/internal/store"
-	"ffuuzz/internal/triage"
 	"ffuuzz/web"
 )
 
-func (c *CLI) runServe(args []string) int {
-	logger := logging.New(c.stderr)
+// runtimeBuilder owns partial construction until Runtime takes over.
+type runtimeBuilder struct {
+	cfg        *config.Config
+	logger     zerolog.Logger
+	components app.Components
+	storage    runtimeStorage
+	execution  runtimeExecution
+	desktop    *desktopRuntime
+}
 
+// Closing a protocol session must not close the application's stdout writer.
+type protocolWriter struct{ io.Writer }
+
+func (protocolWriter) Close() error { return nil }
+
+// Pollable stdout pipes support deadlines; buffers and regular files may not.
+func (w protocolWriter) Write(data []byte) (int, error) {
+	if timed, ok := w.Writer.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		if err := timed.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil && !errors.Is(err, os.ErrNoDeadline) {
+			return 0, err
+		}
+		defer func() { _ = timed.SetWriteDeadline(time.Time{}) }()
+	}
+	return w.Writer.Write(data)
+}
+
+func (c *CLI) runServe(args []string) int {
+	return c.runApplication(args, false)
+}
+
+// Both entry points share construction and hand lifetime ownership to Runtime.
+func (c *CLI) runApplication(args []string, stdio bool) int {
+	logger := logging.New(c.stderr)
 	cfg, err := config.Load(args)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("config load error")
-	}
-
-	database, err := db.Open(cfg.DatabaseURI, logger)
-	if err != nil {
-		logger.Fatal().Err(err).Msg("failed to connect to database")
-	}
-	// Fatal exits the process, so we don't need to return
-	defer func() { _ = database.Close() }()
-
-	recordingStore := db.NewRecordingStore(database.DB, logger)
-	campaignStore := db.NewCampaignStore(database.DB, logger)
-	findingStore := db.NewFindingStore(database.DB, logger)
-	artifactStore := db.NewArtifactStore(database.DB, logger)
-
-	// LLM provider setup (graceful degradation when disabled)
-	llmProvider, err := llm.NewProvider(cfg.LLM, logger)
-	if err != nil {
-		logger.Fatal().Err(err).Msg("failed to create llm provider")
-	}
-	var llmTriager *triage.LLMTriager
-	if llmProvider != nil {
-		llmTriager = triage.NewLLMTriager(llmProvider, logger)
-		logger.Info().Str("provider", cfg.LLM.Provider).Str("model", cfg.LLM.Model).Msg("llm triage enabled")
-	} else {
-		logger.Info().Msg("llm triage disabled")
-	}
-
-	corpusMgr := corpus.NewManager(recordingStore, campaignStore, logger)
-
-	eng := engine.NewEngine(
-		campaignStore,
-		findingStore,
-		artifactStore,
-		corpusMgr,
-		cfg.ArtifactDir,
-		logger,
-	)
-
-	eng.RecoverStuckCampaigns(context.Background())
-
-	if err := os.MkdirAll(cfg.ArtifactDir, 0o750); err != nil {
-		logger.Fatal().Err(err).Msg("failed to create artifact directory")
-	}
-
-	resolver := endpoint.NewResolver(recordingStore, logger)
-	if err := resolver.RebuildFromDB(context.Background()); err != nil {
-		logger.Error().Err(err).Msg("endpoint resolver rebuild failed (continuing without pre-existing collapses)")
-	}
-
-	rec := recorder.NewDBRecorder(recordingStore, resolver, logger)
-
-	cs, err := store.NewCertStore(cfg.CertCache, cfg.TLS, logger)
-	if err != nil {
-		logger.Fatal().Err(err).Msg("failed to create cert store")
-	}
-
-	proxy := mitm.New(mitm.Config{
-		ListenAddr:    cfg.ProxyAddress,
-		CertStore:     cs,
-		Recorder:      rec,
-		MaxBodyBytes:  cfg.MaxBodyBytes,
-		TLSSkipVerify: cfg.TLSSkipVerify,
-		Logger:        logger,
-	})
-
-	errCh := make(chan error, 2)
-
-	go func() {
-		if _, srvErr := proxy.ListenAndServe(); srvErr != nil && !errors.Is(srvErr, http.ErrServerClosed) {
-			logger.Error().Err(srvErr).Msg("proxy exited")
-			errCh <- srvErr
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
 		}
-	}()
-
-	webFS, err := fs.Sub(web.DistFS, "dist")
-	if err != nil {
-		logger.Fatal().Err(err).Msg("failed to prepare embedded web assets")
+		logger.Error().Err(err).Msg("config load error")
+		return 1
 	}
-
-	apiSrv := api.NewServer(api.ServerConfig{
-		Addr:        cfg.APIAddress,
-		Recordings:  recordingStore,
-		Campaigns:   campaignStore,
-		Findings:    findingStore,
-		Artifacts:   artifactStore,
-		Engine:      eng,
-		Health:      database,
-		LLMTriager:  llmTriager,
-		ArtifactDir: cfg.ArtifactDir,
-		WebFS:       webFS,
-		Logger:      logger,
-		EnvPath:     ".env",
-	})
-
-	go func() {
-		if srvErr := apiSrv.ListenAndServe(); srvErr != nil && !errors.Is(srvErr, http.ErrServerClosed) {
-			logger.Error().Err(srvErr).Msg("api server exited")
-			errCh <- srvErr
-		}
-	}()
-
-	logger.Info().
-		Str("proxy", cfg.ProxyAddress).
-		Str("api", cfg.APIAddress).
-		Str("db", sanitizeDSN(cfg.DatabaseURI)).
-		Str("artifacts", cfg.ArtifactDir).
-		Msg("ffuuzz started")
-
+	// Signals cancel initialization as well as the running application.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-
-	eng.StartReproduceWorker(ctx)
-
-	// Start periodic vulnerability grouping
-	go runFindingGroupingLoop(ctx, findingStore, triage.NewTriager(), 15*time.Second, logger)
-
-	select {
-	case <-ctx.Done():
-		logger.Info().Msg("shutdown signal received")
-	case srvErr := <-errCh:
-		logger.Error().Err(srvErr).Msg("server error, initiating shutdown")
-		stop()
+	runtime, err := c.buildRuntime(ctx, cfg, logger, stdio)
+	if err != nil {
+		logger.Error().Err(err).Msg("application initialization failed")
+		return 1
 	}
-
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-	defer shutCancel()
-
-	// 1. Shutdown API server (stop accepting new requests, drain in-flight)
-	apiErr := apiSrv.Shutdown(shutCtx)
-	if apiErr != nil {
-		logger.Error().Err(apiErr).Msg("api server shutdown error")
+	logger.Info().Str("proxy", cfg.ProxyAddress).Str("api", cfg.APIAddress).
+		Str("db", sanitizeDSN(cfg.DatabaseURI)).Str("artifacts", cfg.ArtifactDir).
+		Msg("ffuuzz initialized")
+	if err := runtime.Run(ctx); err != nil {
+		logger.Error().Err(err).Msg("application stopped with errors")
+		return 1
 	}
-
-	// 2. Stop all running campaigns (no new campaigns can start since API is down)
-	eng.StopAll(shutCtx)
-
-	// 3. Shutdown proxy
-	proxyErr := proxy.Shutdown(shutCtx)
-	if proxyErr != nil {
-		logger.Error().Err(proxyErr).Msg("proxy shutdown error")
-	}
-
-	normalClose := 0
-	forcedClose := 0
-	if apiErr == nil {
-		normalClose++
-	} else {
-		forcedClose++
-	}
-	if proxyErr == nil {
-		normalClose++
-	} else {
-		forcedClose++
-	}
-
-	logger.Info().
-		Int("normal_close", normalClose).
-		Int("forced_close", forcedClose).
-		Msg("shutdown complete")
-
+	logger.Info().Msg("shutdown complete")
 	return 0
 }
 
-// runFindingGroupingLoop periodically groups ungrouped confirmed findings.
-func runFindingGroupingLoop(ctx context.Context, store api.FindingStore, triager *triage.Triager, interval time.Duration, logger zerolog.Logger) {
+// Keep concrete dependency wiring in CLI; Runtime receives only lifecycle ports.
+func (c *CLI) buildRuntime(ctx context.Context, cfg *config.Config, logger zerolog.Logger, stdio bool) (*app.Runtime, error) {
+	return c.assembleRuntime(ctx, cfg, logger, stdio, nil)
+}
+
+// Desktop selects infrastructure while sharing every application construction stage.
+func (c *CLI) assembleRuntime(ctx context.Context, cfg *config.Config, logger zerolog.Logger, stdio bool, desktop *desktopRuntime) (_ *app.Runtime, constructionErr error) {
+	// Bound construction and every recovery call without tying the runtime to it.
+	ctx, cancelStartup := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancelStartup()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b := runtimeBuilder{cfg: cfg, logger: logger, desktop: desktop}
+	components := &b.components
+	components.OnShutdownProgress = shutdownProgressLogger(logger)
+	if desktop != nil {
+		components.DatabaseProcess = desktop.database
+	}
+	transferred := false
+	// Every early return releases created resources, including unstarted servers.
+	defer func() {
+		if !transferred {
+			cleanup, stop := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+			defer stop()
+			if err := app.Cleanup(cleanup, *components); err != nil {
+				logger.Error().Err(err).Msg("application startup cleanup failed")
+				if desktop != nil {
+					desktop.cleanupErr = err
+					constructionErr = errors.Join(constructionErr, err)
+				}
+			}
+		}
+	}()
+
+	if errs := config.ValidateSettings(cfg); len(errs) > 0 {
+		return nil, errs[0]
+	}
+	var apiTLS *tls.Config
+	if !stdio {
+		if errs := config.ValidateListeners(cfg); len(errs) > 0 {
+			return nil, errs[0]
+		}
+	}
+
+	// Fail before opening PostgreSQL when direct network access lacks encryption.
+	if !stdio {
+		var tlsErr error
+		apiTLS, tlsErr = config.LoadAPITLS(cfg.APIAddress, cfg.APITLSCert, cfg.APITLSKey)
+		if tlsErr != nil {
+			return nil, tlsErr
+		}
+	}
+
+	// Preserve explicit stage order and fail through the same partial cleanup owner.
+	if desktop != nil {
+		dsn, err := desktop.database.Start(ctx)
+		if err != nil {
+			desktop.startupCode = localdb.Code(err)
+			return nil, err
+		}
+		cfg.DatabaseURI = dsn
+		desktop.send(desktopEvent{Type: "stage", Stage: "application"})
+	}
+	for _, prepare := range []func(context.Context) error{b.openStorage, b.prepareEngine, b.recoverHistory, b.prepareAutopilot, b.prepareCapture} {
+		if err := prepare(ctx); err != nil {
+			return nil, err
+		}
+	}
+	webFS, err := fs.Sub(web.DistFS, "dist")
+	if err != nil {
+		return nil, errors.New("failed to prepare embedded web assets")
+	}
+
+	ops, err := b.prepareOperations()
+	if err != nil {
+		return nil, err
+	}
+	if err := b.prepareTransports(ctx, apiTLS, webFS, ops, stdio, c.stdout); err != nil {
+		return nil, err
+	}
+	if desktop != nil {
+		desktop.stateMu.Lock()
+		desktop.activity = func(ctx context.Context) (bool, error) {
+			if b.execution.browserCapture != nil && b.execution.browserCapture.HasActiveWork() {
+				return true, nil
+			}
+			active, err := b.storage.database.HasActiveWork(ctx)
+			if err != nil || active {
+				return active, err
+			}
+			return b.execution.localModels.HasActiveWork() || desktop.api.ActiveDesktopRequests() > 0, nil
+		}
+		desktop.stateMu.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	runtime, err := app.New(*components, cfg.ShutdownTimeout)
+	if err != nil {
+		return nil, err
+	}
+	transferred = true
+	return runtime, nil
+}
+
+// Adapt MITM's server return value to the lifecycle contract.
+type proxyServer struct{ *mitm.Proxy }
+
+func (p proxyServer) ListenAndServe() error {
+	_, err := p.Proxy.ListenAndServe()
+	return err
+}
+
+// Periodic and final grouping share the same bounded query/update contract.
+func runFindingGroupingLoop(ctx context.Context, store engine.PendingGroupingStore, interval time.Duration, logger zerolog.Logger) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -207,28 +206,11 @@ func runFindingGroupingLoop(ctx context.Context, store api.FindingStore, triager
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			findings, err := store.ListAll(ctx, "", "", string(model.FindingConfirmed), nil, 10000, 0)
+			batch, cancel := context.WithTimeout(ctx, 10*time.Second)
+			_, err := engine.GroupPendingFindings(batch, store, "")
+			cancel()
 			if err != nil {
-				logger.Warn().Err(err).Msg("periodic grouping: list findings failed")
-				continue
-			}
-			var ungrouped []model.Finding
-			for _, f := range findings {
-				if f.GroupID == nil {
-					ungrouped = append(ungrouped, f)
-				}
-			}
-			if len(ungrouped) < 2 {
-				continue
-			}
-			groups := triager.GroupFindings(ungrouped)
-			for _, groupFindings := range groups {
-				groupID := uuid.New().String()
-				for _, f := range groupFindings {
-					if err := store.UpdateFindingGroup(ctx, f.ID, groupID); err != nil {
-						logger.Warn().Err(err).Str("finding_id", f.ID).Msg("periodic grouping: update failed")
-					}
-				}
+				logger.Warn().Err(err).Msg("periodic grouping batch failed")
 			}
 		}
 	}

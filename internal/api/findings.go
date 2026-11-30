@@ -2,50 +2,33 @@ package api
 
 import (
 	"net/http"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"ffuuzz/internal/model"
+	"ffuuzz/internal/operations"
 )
 
 func (s *Server) listFindings(c *gin.Context) {
-	limit, offset := s.parsePagination(c)
-	campaignID := c.Query("campaign_id")
-	if campaignID != "" && !validateUUID(campaignID) {
-		errorResponse(c, http.StatusBadRequest, "INVALID_CAMPAIGN_ID", "campaign_id must be a valid UUID")
+	limit, offset, ok := s.parsePagination(c)
+	if !ok {
 		return
 	}
-	typeFilter := c.Query("type")
-	if !validateEnumParam(typeFilter, validFindingTypes) {
-		errorResponse(c, http.StatusBadRequest, "INVALID_TYPE", "type must be one of: TIMEOUT, SERVER_ERROR, LATENCY_REGRESSION, REGEX_MATCH")
-		return
-	}
-	statusFilter := c.Query("status")
-	if !validateEnumParam(statusFilter, validFindingStatuses) {
-		errorResponse(c, http.StatusBadRequest, "INVALID_STATUS", "status must be one of: UNCONFIRMED, CONFIRMED")
-		return
-	}
-	since, err := parseSinceParam(c)
+	s.respondFindings(c, c.Query("campaign_id"), limit, offset)
+}
+
+func (s *Server) respondFindings(c *gin.Context, campaignID string, limit, offset int) {
+	findings, err := s.findingOps.QueryFindings(c.Request.Context(), operations.FindingFilter{
+		CampaignID: campaignID, Type: c.Query("type"), Status: c.Query("status"),
+		Severity: c.Query("severity"), ReviewLabel: c.Query("review_label"), ReviewPriority: c.Query("review_priority"),
+		Since: c.Query("since"), Limit: limit, Offset: offset,
+	})
 	if err != nil {
-		errorResponse(c, http.StatusBadRequest, "INVALID_SINCE", "invalid since parameter: expected RFC3339 format")
+		s.operationStoreError(c, "LIST_FAILED", err)
 		return
 	}
-
-	findings, err := s.findings.ListAll(c.Request.Context(), campaignID, typeFilter, statusFilter, since, limit, offset)
-	if err != nil {
-		s.internalError(c, "LIST_FAILED", err)
-		return
-	}
-
-	if len(findings) == 0 {
-		c.Status(http.StatusNoContent)
-		return
-	}
-
-	c.JSON(http.StatusOK, findings)
+	listResponse(c, findings)
 }
 
 func (s *Server) getFinding(c *gin.Context) {
@@ -54,13 +37,9 @@ func (s *Server) getFinding(c *gin.Context) {
 		return
 	}
 
-	finding, err := s.findings.GetByID(c.Request.Context(), id)
+	finding, err := s.findingOps.Finding(c.Request.Context(), id)
 	if err != nil {
-		s.internalError(c, "GET_FAILED", err)
-		return
-	}
-	if finding == nil {
-		errorResponse(c, http.StatusNotFound, "NOT_FOUND", "finding not found")
+		s.operationStoreError(c, "GET_FAILED", err)
 		return
 	}
 
@@ -73,24 +52,14 @@ func (s *Server) getFindingArtifact(c *gin.Context) {
 		return
 	}
 
-	artifact, err := s.artifacts.GetByFindingID(c.Request.Context(), id)
+	data, err := s.findingOps.FindingArtifactData(c.Request.Context(), id)
 	if err != nil {
-		s.internalError(c, "GET_FAILED", err)
-		return
-	}
-	if artifact == nil {
-		errorResponse(c, http.StatusNotFound, "NOT_FOUND", "artifact not found for this finding")
-		return
-	}
-
-	filePath := filepath.Join(s.artifactDir, artifact.FilePath)
-	if !isPathContained(s.artifactDir, filePath) {
-		errorResponse(c, http.StatusBadRequest, "INVALID_PATH", "artifact path is invalid")
-		return
-	}
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		s.internalError(c, "READ_FAILED", err)
+		if operations.PublicError(err).Code == "ARTIFACT_UNAVAILABLE" {
+			// Metadata exists: preserve the local REST read-failure contract.
+			errorResponse(c, http.StatusInternalServerError, "READ_FAILED", "artifact unavailable")
+			return
+		}
+		s.operationError(c, err)
 		return
 	}
 
@@ -107,42 +76,18 @@ func (s *Server) reproduceFinding(c *gin.Context) {
 		return
 	}
 
-	var req reproduceRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		// Default to 3 runs if not specified
-		req.Runs = 3
+	req := &reproduceRequest{Runs: 3}
+	if !bindJSON(c, &req, true, "INVALID_BODY") {
+		return
 	}
-
-	if req.Runs < 1 || req.Runs > 20 {
-		errorResponse(c, http.StatusUnprocessableEntity, "INVALID_RUNS", "runs must be between 1 and 20")
+	if req == nil {
+		errorResponse(c, http.StatusBadRequest, "INVALID_BODY", "a reproduction JSON object is required")
 		return
 	}
 
-	finding, err := s.findings.GetByID(c.Request.Context(), id)
-	if err != nil {
-		s.internalError(c, "GET_FAILED", err)
+	if _, err := s.findingOps.Reproduce(c.Request.Context(), id, req.Runs); err != nil {
+		s.operationError(c, err)
 		return
 	}
-	if finding == nil {
-		errorResponse(c, http.StatusNotFound, "NOT_FOUND", "finding not found")
-		return
-	}
-
-	// Check if already enqueued/running
-	if finding.ReproduceStatus == string(model.ReproduceEnqueued) || finding.ReproduceStatus == string(model.ReproduceRunning) {
-		errorResponse(c, http.StatusConflict, "ALREADY_QUEUED", "reproduction already "+finding.ReproduceStatus)
-		return
-	}
-
-	if err := s.findings.UpdateReproduceStatus(c.Request.Context(), id, string(model.ReproduceEnqueued), req.Runs); err != nil {
-		s.internalError(c, "UPDATE_FAILED", err)
-		return
-	}
-
-	c.JSON(http.StatusAccepted, gin.H{
-		"finding_id":       id,
-		"reproduce_status": string(model.ReproduceEnqueued),
-		"runs":             req.Runs,
-		"enqueued_at":      time.Now().UTC().Format(time.RFC3339),
-	})
+	c.JSON(http.StatusAccepted, reproductionAcceptedView{FindingID: id, ReproduceStatus: string(model.ReproduceEnqueued), Runs: req.Runs, EnqueuedAt: time.Now().UTC().Truncate(time.Second)})
 }

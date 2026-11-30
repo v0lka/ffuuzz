@@ -25,7 +25,7 @@ func TestRegistry_MetricsRegistered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Gather: %v", err)
 	}
-	// We registered 9 metrics in init()
+	// Storage-backed gauges are supplied separately by the composition root.
 	names := make(map[string]bool)
 	for _, mf := range mfs {
 		names[mf.GetName()] = true
@@ -33,7 +33,6 @@ func TestRegistry_MetricsRegistered(t *testing.T) {
 	expected := []string{
 		"ffuuzz_tests_total",
 		"ffuuzz_request_duration_seconds",
-		"ffuuzz_corpus_size",
 		"ffuuzz_cert_cache_hits_total",
 		"ffuuzz_cert_cache_misses_total",
 		"ffuuzz_cert_cache_evictions_total",
@@ -51,7 +50,6 @@ func TestMetrics_Increment(t *testing.T) {
 	TestsTotal.WithLabelValues("GET", "/").Inc()
 	FindingsTotal.WithLabelValues("TIMEOUT", "GET", "/").Inc()
 	RequestDuration.Observe(0.5)
-	CorpusSize.Set(10)
 	CertCacheHits.Inc()
 	CertCacheMisses.Inc()
 	CertCacheEvictions.Inc()

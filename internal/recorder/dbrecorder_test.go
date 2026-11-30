@@ -199,3 +199,46 @@ func TestDBRecorder_Close(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 }
+
+// Independent records enter the store concurrently; admission stays bounded.
+func TestDBRecorderBoundsConcurrencyAndAdmissionCancellation(t *testing.T) {
+	entered := make(chan struct{}, 8)
+	release := make(chan struct{})
+	done := make(chan error, 8)
+	store := &mockRecordingInserter{findOrAppendFn: func(ctx context.Context, _ model.RecordingSession) (string, bool, error) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return "saved", false, nil
+		case <-ctx.Done():
+			return "", false, ctx.Err()
+		}
+	}}
+	rec := NewDBRecorder(store, nil, zerolog.Nop())
+	tx := &TxRecord{Method: "GET", URL: "http://example.test/", Time: time.Now()}
+	for range 8 {
+		go func() { done <- rec.Record(tx) }()
+	}
+	defer close(release)
+	for range 8 {
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatal("independent records serialized behind a global mutex")
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := rec.record(ctx, tx); !errors.Is(err, context.Canceled) {
+		t.Fatal("admission ignored cancellation", err)
+	}
+	// Release before waiting, without closing a channel twice on a failing test.
+	for range 8 {
+		release <- struct{}{}
+	}
+	for range 8 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}

@@ -5,7 +5,6 @@ import {
     FindingTypeBadge,
     FindingStatusBadge,
     MethodBadge,
-    TruncatedEndpoint,
 } from "@/components/StatusBadge";
 import type { CampaignStatus, FindingType, FindingStatus } from "@/types/api";
 
@@ -13,9 +12,7 @@ import type { CampaignStatus, FindingType, FindingStatus } from "@/types/api";
 // provide an initial route that starts with the basename.
 const ROUTE = { initialEntries: ["/ui"] };
 
-// ---------------------------------------------------------------------------
 // CampaignStatusBadge
-// ---------------------------------------------------------------------------
 describe("CampaignStatusBadge", () => {
     const cases: Array<{
         status: CampaignStatus;
@@ -43,9 +40,7 @@ describe("CampaignStatusBadge", () => {
     );
 });
 
-// ---------------------------------------------------------------------------
 // FindingTypeBadge
-// ---------------------------------------------------------------------------
 describe("FindingTypeBadge", () => {
     describe("without httpStatus", () => {
         const cases: Array<{
@@ -88,9 +83,7 @@ describe("FindingTypeBadge", () => {
     });
 });
 
-// ---------------------------------------------------------------------------
 // FindingStatusBadge
-// ---------------------------------------------------------------------------
 describe("FindingStatusBadge", () => {
     const cases: Array<{
         status: FindingStatus;
@@ -110,9 +103,7 @@ describe("FindingStatusBadge", () => {
     );
 });
 
-// ---------------------------------------------------------------------------
 // MethodBadge
-// ---------------------------------------------------------------------------
 describe("MethodBadge", () => {
     const cases: Array<{
         method: string;
@@ -134,33 +125,4 @@ describe("MethodBadge", () => {
             expect(badge.className).toContain(expectedClass);
         },
     );
-});
-
-// ---------------------------------------------------------------------------
-// TruncatedEndpoint
-// ---------------------------------------------------------------------------
-describe("TruncatedEndpoint", () => {
-    it("renders the value", () => {
-        render(<TruncatedEndpoint value="/api/v1/users/12345/profile" />, ROUTE);
-        expect(
-            screen.getByText("/api/v1/users/12345/profile"),
-        ).toBeInTheDocument();
-    });
-
-    it("has a title attribute set to the value", () => {
-        render(<TruncatedEndpoint value="/api/v1/users/12345/profile" />, ROUTE);
-        const el = screen.getByText("/api/v1/users/12345/profile");
-        expect(el).toHaveAttribute("title", "/api/v1/users/12345/profile");
-    });
-
-    it("has the expected CSS classes", () => {
-        render(<TruncatedEndpoint value="/some/path" />, ROUTE);
-        const el = screen.getByText("/some/path");
-        expect(el.className).toContain("font-mono");
-        expect(el.className).toContain("text-xs");
-        expect(el.className).toContain("block");
-        expect(el.className).toContain("overflow-hidden");
-        expect(el.className).toContain("whitespace-nowrap");
-        expect(el.className).toContain("text-ellipsis");
-    });
 });

@@ -14,7 +14,6 @@ import (
 	"math/big"
 	"net"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -45,16 +44,10 @@ type CertStore struct {
 }
 
 // NewCertStore creates a CertStore, loading or generating a root CA certificate.
-// It initializes the LRU cache and optionally persists certificates to disk.
+// It initializes the leaf LRU cache and optionally persists the root CA to disk.
 func NewCertStore(cfg config.CertCacheConfig, tlsCfg config.TLSConfig, logger zerolog.Logger) (*CertStore, error) {
 	if cfg.CertDir == "" && !cfg.MemoryOnly {
 		return nil, errors.New("cert_dir required when memory_only is false")
-	}
-
-	if !cfg.MemoryOnly {
-		if err := os.MkdirAll(cfg.CertDir, 0750); err != nil {
-			return nil, fmt.Errorf("create cert dir: %w", err)
-		}
 	}
 
 	maxEntries := cfg.MaxEntries
@@ -111,20 +104,48 @@ func (c *CertStore) HandshakeTimeout() time.Duration {
 	return c.tlsTimeout
 }
 
+// RootCAPEM returns the public CA certificate for isolated crawler clients.
+// The private key and the internal certificate buffers are never exposed.
+func (c *CertStore) RootCAPEM() []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.rootX.Raw})
+}
+
 func (c *CertStore) loadOrCreateRoot() error {
 	if c.memOnly {
 		return c.createRoot()
 	}
 
-	certPath := filepath.Join(c.dir, "ca.pem")
-	keyPath := filepath.Join(c.dir, "ca.key")
+	root, err := openPrivateCertDir(c.dir)
+	if err != nil {
+		return fmt.Errorf("open cert dir: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	lock, err := lockCertRoot(root)
+	if err != nil {
+		return fmt.Errorf("lock CA initialization: %w", err)
+	}
+	defer func() { _ = lock.Close() }()
 
-	if _, err := os.Stat(certPath); err == nil {
-		certPEM, err := os.ReadFile(certPath)
+	certInfo, certErr := root.Lstat("ca.pem")
+	keyInfo, keyErr := root.Lstat("ca.key")
+	if certErr != nil && !errors.Is(certErr, os.ErrNotExist) {
+		return fmt.Errorf("stat root certificate: %w", certErr)
+	}
+	if keyErr != nil && !errors.Is(keyErr, os.ErrNotExist) {
+		return fmt.Errorf("stat root key: %w", keyErr)
+	}
+	if (certErr == nil) != (keyErr == nil) {
+		return errors.New("incomplete CA keypair; refusing to replace it")
+	}
+	if certErr == nil {
+		if !certInfo.Mode().IsRegular() || !keyInfo.Mode().IsRegular() {
+			return errors.New("CA certificate and key must be regular files")
+		}
+		certPEM, err := readCAFile(root, "ca.pem", false)
 		if err != nil {
 			return err
 		}
-		keyPEM, err := os.ReadFile(keyPath)
+		keyPEM, err := readCAFile(root, "ca.key", true)
 		if err != nil {
 			return err
 		}
@@ -134,6 +155,9 @@ func (c *CertStore) loadOrCreateRoot() error {
 		}
 		xs, err := x509.ParseCertificate(tlscert.Certificate[0])
 		if err != nil {
+			return err
+		}
+		if err := validateSigningCA(xs); err != nil {
 			return err
 		}
 		c.root = &tlscert
@@ -146,7 +170,8 @@ func (c *CertStore) loadOrCreateRoot() error {
 		return err
 	}
 
-	// Persist to disk atomically
+	// Publish each complete file without overwriting an existing CA. The lock
+	// covers generation and both publications, including concurrent processes.
 	certPEM := pem.EncodeToMemory(&pem.Block{
 		Type:  "CERTIFICATE",
 		Bytes: c.root.Certificate[0],
@@ -160,12 +185,10 @@ func (c *CertStore) loadOrCreateRoot() error {
 		Bytes: keyBytes,
 	})
 
-	certPath = filepath.Join(c.dir, "ca.pem")
-	keyPath = filepath.Join(c.dir, "ca.key")
-	if err := atomicWrite(c.logger, certPath, certPEM, 0644); err != nil {
+	if err := writeCertFile(root, "ca.key", keyPEM, 0o600, false); err != nil {
 		return err
 	}
-	if err := atomicWrite(c.logger, keyPath, keyPEM, 0600); err != nil {
+	if err := writeCertFile(root, "ca.pem", certPEM, 0o644, false); err != nil {
 		return err
 	}
 	return nil
@@ -218,22 +241,24 @@ func (c *CertStore) createRoot() error {
 // cache. On cache miss it generates a new certificate with retry.
 // Uses singleflight to prevent concurrent generation of the same certificate.
 func (c *CertStore) GetCertFor(host string) (tls.Certificate, error) {
-	c.mu.Lock()
-	if cert, ok := c.cache.Get(host); ok {
-		metrics.CertCacheHits.Inc()
-		c.mu.Unlock()
-		return *cert, nil
+	var err error
+	host, err = normalizeCertHost(host)
+	if err != nil {
+		return tls.Certificate{}, err
 	}
-	c.mu.Unlock()
+	if !certificateCurrent(c.rootX) {
+		return tls.Certificate{}, errors.New("CA certificate is outside its validity period")
+	}
+	if cert, ok := c.cachedCert(host); ok {
+		metrics.CertCacheHits.Inc()
+		return cert, nil
+	}
 
 	result, err, _ := c.sfGroup.Do(host, func() (any, error) {
 		// Double-check cache inside singleflight to handle race
-		c.mu.Lock()
-		if cert, ok := c.cache.Get(host); ok {
-			c.mu.Unlock()
-			return *cert, nil
+		if cert, ok := c.cachedCert(host); ok {
+			return cert, nil
 		}
-		c.mu.Unlock()
 
 		metrics.CertCacheMisses.Inc()
 
@@ -262,6 +287,20 @@ func (c *CertStore) GetCertFor(host string) (tls.Certificate, error) {
 	return result.(tls.Certificate), nil
 }
 
+func (c *CertStore) cachedCert(host string) (tls.Certificate, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cert, ok := c.cache.Get(host)
+	if !ok {
+		return tls.Certificate{}, false
+	}
+	if !certificateCurrent(cert.Leaf) {
+		c.cache.Remove(host)
+		return tls.Certificate{}, false
+	}
+	return *cert, true
+}
+
 func (c *CertStore) generateLeaf(host string) (tls.Certificate, error) {
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -283,68 +322,32 @@ func (c *CertStore) generateLeaf(host string) (tls.Certificate, error) {
 		DNSNames:    []string{host},
 		IPAddresses: []net.IP{},
 	}
+	if tmpl.NotAfter.After(c.rootX.NotAfter) {
+		tmpl.NotAfter = c.rootX.NotAfter
+	}
+	if tmpl.NotBefore.Before(c.rootX.NotBefore) {
+		tmpl.NotBefore = c.rootX.NotBefore
+	}
+	if !certificateCurrent(c.rootX) {
+		return tls.Certificate{}, errors.New("CA certificate is outside its validity period")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		tmpl.DNSNames = nil
+		tmpl.IPAddresses = []net.IP{ip}
+	}
 
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.rootX, &priv.PublicKey, c.root.PrivateKey)
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-
-	if !c.memOnly {
-		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-		keyPEM := pem.EncodeToMemory(&pem.Block{
-			Type:  "RSA PRIVATE KEY",
-			Bytes: x509.MarshalPKCS1PrivateKey(priv),
-		})
-		if err := atomicWrite(c.logger, filepath.Join(c.dir, host+".pem"), certPEM, 0644); err != nil {
-			c.logger.Warn().Err(err).Str("host", host).Msg("failed to write cert to disk")
-			metrics.CertErrors.Inc()
-			// Non-fatal: cert still works in memory
-		}
-		if err := atomicWrite(c.logger, filepath.Join(c.dir, host+".key"), keyPEM, 0600); err != nil {
-			c.logger.Warn().Err(err).Str("host", host).Msg("failed to write key to disk")
-			metrics.CertErrors.Inc()
-		}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return tls.Certificate{}, err
 	}
 
 	return tls.Certificate{
 		Certificate: [][]byte{der},
 		PrivateKey:  priv,
+		Leaf:        leaf,
 	}, nil
-}
-
-// atomicWrite writes data to a unique temp file then renames it to path.
-// Using a unique temp file name avoids race conditions under concurrent access.
-func atomicWrite(logger zerolog.Logger, path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-
-	if _, err := tmp.Write(data); err != nil {
-		if cerr := tmp.Close(); cerr != nil {
-			logger.Warn().Err(cerr).Str("path", tmpName).Msg("close temp file failed during cleanup")
-		}
-		if rerr := os.Remove(tmpName); rerr != nil {
-			logger.Warn().Err(rerr).Str("path", tmpName).Msg("remove temp file failed during cleanup")
-		}
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		if cerr := tmp.Close(); cerr != nil {
-			logger.Warn().Err(cerr).Str("path", tmpName).Msg("close temp file failed during cleanup")
-		}
-		if rerr := os.Remove(tmpName); rerr != nil {
-			logger.Warn().Err(rerr).Str("path", tmpName).Msg("remove temp file failed during cleanup")
-		}
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		if rerr := os.Remove(tmpName); rerr != nil {
-			logger.Warn().Err(rerr).Str("path", tmpName).Msg("remove temp file failed during cleanup")
-		}
-		return err
-	}
-	return os.Rename(tmpName, path)
 }

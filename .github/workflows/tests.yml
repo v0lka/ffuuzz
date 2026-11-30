@@ -2,24 +2,24 @@ name: Tests
 
 on:
   push:
-    branches:
-      - '**'
+    branches: ['**']
   pull_request:
-    branches:
-      - '**'
+    branches: ['**']
+
+permissions:
+  contents: read
 
 jobs:
   test:
-    name: Run Tests
+    name: Go tests and integration tests
     runs-on: ubuntu-latest
-
     services:
       postgres:
         image: postgres:16
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: ffuuzz_test
+          POSTGRES_DB: ffuuzz_fixes_acceptance
         options: >-
           --health-cmd pg_isready
           --health-interval 10s
@@ -27,42 +27,108 @@ jobs:
           --health-retries 5
         ports:
           - 5432:5432
-
+    env:
+      FFUUZZ_FIX_TEST_DSN: postgres://postgres:postgres@127.0.0.1:5432/ffuuzz_fixes_acceptance?sslmode=disable
+      FFUUZZ_REQUIRE_DB_TESTS: '1'
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
-          go-version: '1.25.0'
-
-      - name: Cache Go modules
-        uses: actions/cache@v4
-        with:
-          path: ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
-
+          go-version-file: go.mod
       - name: Download dependencies
         run: go mod download
-
-      - name: Run tests
-        env:
-          DATABASE_URL: postgres://postgres:postgres@localhost:5432/ffuuzz_test?sslmode=disable
-        run: go test ./... -race -v
-
-      - name: Run tests with coverage
-        env:
-          DATABASE_URL: postgres://postgres:postgres@localhost:5432/ffuuzz_test?sslmode=disable
-        run: go test ./... -race -coverprofile=coverage.out -covermode=atomic
-
+      - name: Check reachable Go vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Test PostgreSQL transport cancellation
+        run: go test github.com/lib/pq -run '^TestFFUUZZ' -count=1 -race
+      - name: Install matching PostgreSQL backup clients
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+      - name: Test with race detector and coverage
+        run: go test -p=1 ./... -count=1 -race -coverprofile=coverage.out -covermode=atomic
+      - name: Save coverage for badge
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage
+          path: coverage.out
+          if-no-files-found: error
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4
         with:
           files: ./coverage.out
           fail_ci_if_error: false
-          verbose: true
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  frontend:
+    name: Frontend checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test -- --maxWorkers=2
+      - run: npm run build
+
+  product:
+    name: Built product acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ffuuzz_product_acceptance
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      FFUUZZ_PRODUCT_TEST_DSN: postgres://postgres:postgres@127.0.0.1:5432/ffuuzz_product_acceptance?sslmode=disable
+      FFUUZZ_REQUIRE_BROWSER_TESTS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Select Chrome for required browser acceptance
+        run: |
+          browser="$(command -v google-chrome)"
+          test -x "$browser"
+          echo "FFUUZZ_TEST_CHROME=$browser" >> "$GITHUB_ENV"
+      - name: Exercise crawler policies in Chrome
+        run: |
+          go test -race -count=1 -timeout=5m -v ./internal/cli \
+            -run '^(TestBrowser(Crawl|Workflow).*|TestBrowserLoginCookieTransferKeepsExactScope|TestCrawlKeepsTargetCookiesSeparateFromRobotsAndAuxiliaryResponses)$' \
+            -test.chrome="${FFUUZZ_TEST_CHROME:?Chrome path is required}"
+      - name: Build frontend and backend, then exercise the executable
+        run: make test-product
+
+  coverage-badge:
+    needs: [test, frontend]
+    if: github.event_name == 'push'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/coverage-badge.yml

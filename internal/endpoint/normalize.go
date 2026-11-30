@@ -116,14 +116,10 @@ func hasMixedClasses(s string) bool {
 	return classes >= 2
 }
 
-// SplitPathSegments splits a URL path into non-empty segments, discarding
-// empty strings between consecutive slashes.
+// SplitPathSegments removes only the root delimiter; empty routing segments remain distinct.
 func SplitPathSegments(path string) []string {
-	var segments []string
-	for _, s := range strings.Split(path, "/") {
-		if s != "" {
-			segments = append(segments, s)
-		}
+	if path == "" || path == "/" {
+		return nil
 	}
-	return segments
+	return strings.Split(strings.TrimPrefix(path, "/"), "/")
 }

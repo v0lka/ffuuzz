@@ -10,11 +10,11 @@ import (
 
 func TestDefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()
-	if cfg.APIAddress != ":8081" {
-		t.Errorf("APIAddress = %q, want %q", cfg.APIAddress, ":8081")
+	if cfg.APIAddress != "127.0.0.1:8081" {
+		t.Errorf("APIAddress = %q, want %q", cfg.APIAddress, "127.0.0.1:8081")
 	}
-	if cfg.ProxyAddress != ":8080" {
-		t.Errorf("ProxyAddress = %q, want %q", cfg.ProxyAddress, ":8080")
+	if cfg.ProxyAddress != "127.0.0.1:8080" {
+		t.Errorf("ProxyAddress = %q, want %q", cfg.ProxyAddress, "127.0.0.1:8080")
 	}
 	if cfg.Workers != 8 {
 		t.Errorf("Workers = %d, want 8", cfg.Workers)
@@ -60,7 +60,7 @@ func TestLoad_DefaultsOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.APIAddress != ":8081" {
+	if cfg.APIAddress != "127.0.0.1:8081" {
 		t.Errorf("APIAddress = %q, want default", cfg.APIAddress)
 	}
 }

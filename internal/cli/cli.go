@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"ffuuzz/internal/localmodel"
 	"fmt"
 	"io"
 	"os"
@@ -37,8 +38,16 @@ func (c *CLI) Run(args []string) int {
 	cmd := args[0]
 
 	switch cmd {
+	case localmodel.WorkerCommand:
+		return localmodel.RunWorker(os.Stdin)
+	case "storage":
+		return c.runStorage(args[1:])
 	case "serve":
 		return c.runServe(args[1:])
+	case "desktop":
+		return c.runDesktop(args[1:])
+	case "mcp":
+		return c.runApplication(args[1:], true)
 	case "proxy":
 		return c.runProxy(args[1:])
 	case "record":
@@ -55,7 +64,9 @@ func (c *CLI) printUsage() {
 
 commands:
   serve    run full ffuuzz (proxy + API + engine)
+  mcp      run MCP over stdio (protocol on stdout, logs on stderr)
   proxy    run MITM proxy only (dev mode)
+  storage  inspect budgets, compact metadata, delete selected history or change findings layout
   record   analyze recorded JSONL log
 
 use "ffuuzz <command> -h" for command-specific flags

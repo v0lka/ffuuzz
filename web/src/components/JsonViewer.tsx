@@ -11,10 +11,7 @@ export function JsonViewer({ data, defaultExpanded = true }: Props) {
 
     return (
         <div className="relative">
-            <button
-                className="btn btn-ghost btn-xs absolute top-2 right-2 z-10"
-                onClick={() => setExpanded(!expanded)}
-            >
+            <button className="btn btn-ghost btn-xs absolute top-2 right-2 z-10" onClick={() => setExpanded(!expanded)}>
                 {expanded ? "Collapse" : "Expand"}
             </button>
             <pre className="bg-base-300 rounded-box p-4 text-xs overflow-x-auto max-h-96 overflow-y-auto">

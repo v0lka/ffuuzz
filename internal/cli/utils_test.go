@@ -13,7 +13,7 @@ func TestSanitizeDSN(t *testing.T) {
 		{
 			name:     "postgres with password",
 			dsn:      "postgres://user:secret@localhost:5432/dbname",
-			expected: "postgres://user:xxxxx@localhost:5432/dbname",
+			expected: "postgres://localhost:5432/dbname",
 		},
 		{
 			name:     "mysql with password",
@@ -23,7 +23,7 @@ func TestSanitizeDSN(t *testing.T) {
 		{
 			name:     "no password",
 			dsn:      "postgres://user@localhost:5432/dbname",
-			expected: "postgres://user@localhost:5432/dbname",
+			expected: "postgres://localhost:5432/dbname",
 		},
 		{
 			name:     "invalid URL",
@@ -33,12 +33,20 @@ func TestSanitizeDSN(t *testing.T) {
 		{
 			name:     "empty string",
 			dsn:      "",
-			expected: "",
+			expected: "<redacted>",
 		},
 		{
 			name:     "URL with special characters in password",
 			dsn:      "postgres://user:p@ss:w0rd!@localhost:5432/dbname",
-			expected: "postgres://user:xxxxx@localhost:5432/dbname",
+			expected: "postgres://localhost:5432/dbname",
+		},
+		{
+			name: "query credentials", dsn: "postgres://localhost/db?password=PRIVATE&sslkey=PRIVATE#PRIVATE",
+			expected: "postgres://localhost/db",
+		},
+		{
+			name: "keyword credentials", dsn: "host=localhost password=PRIVATE dbname=db",
+			expected: "<redacted>",
 		},
 	}
 

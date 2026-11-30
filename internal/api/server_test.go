@@ -15,19 +15,30 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"ffuuzz/internal/engine"
 	"ffuuzz/internal/model"
+	"ffuuzz/internal/operations"
+	"ffuuzz/internal/settings"
 )
 
 type mockRecordingStore struct {
-	getByIDFn                func(ctx context.Context, id string, includeEntries bool, maxBodyBytes int) (*model.RecordingSession, error)
-	getByIDsFn               func(ctx context.Context, ids []string) ([]model.RecordingSession, error)
-	upsertFn                 func(ctx context.Context, sess model.RecordingSession) (bool, error)
-	listFn                   func(ctx context.Context, limit, offset int, hostFilter, pathPrefix string) ([]model.RecordingSession, error)
-	listAllFn                func(ctx context.Context, hostFilter, pathPrefix string) ([]model.RecordingSession, error)
-	deleteFn                 func(ctx context.Context, id string) (bool, error)
-	isUsedByActiveCampaignFn func(ctx context.Context, id string) (bool, error)
-	getTreeFn                func(ctx context.Context) ([]model.TreeEntry, error)
-	deleteByPrefixFn         func(ctx context.Context, scheme, host string, port int, pathPrefix string) (int64, error)
+	readEntriesFn    func(context.Context, string, int, int, int) ([]model.Exchange, bool, error)
+	setKindFn        func(context.Context, string, model.RecordingKind) (*model.RecordingSession, error)
+	getByIDFn        func(ctx context.Context, id string, includeEntries bool, maxBodyBytes int) (*model.RecordingSession, error)
+	getByIDsFn       func(ctx context.Context, ids []string) ([]model.RecordingSession, error)
+	upsertFn         func(ctx context.Context, sess model.RecordingSession) (bool, error)
+	listFn           func(ctx context.Context, limit, offset int, hostFilter, pathPrefix string) ([]model.RecordingSession, error)
+	listAllFn        func(ctx context.Context, hostFilter, pathPrefix string) ([]model.RecordingSession, error)
+	deleteFn         func(ctx context.Context, id string) (bool, error)
+	getTreeFn        func(ctx context.Context) ([]model.TreeEntry, error)
+	deleteByPrefixFn func(ctx context.Context, scheme, host string, port int, pathPrefix string) (int64, error)
+}
+
+func (m *mockRecordingStore) SetKind(ctx context.Context, id string, kind model.RecordingKind) (*model.RecordingSession, error) {
+	if m.setKindFn != nil {
+		return m.setKindFn(ctx, id, kind)
+	}
+	return &model.RecordingSession{ID: id, Kind: kind, Source: "legacy"}, nil
 }
 
 func (m *mockRecordingStore) GetByID(ctx context.Context, id string, includeEntries bool, maxBodyBytes int) (*model.RecordingSession, error) {
@@ -36,9 +47,52 @@ func (m *mockRecordingStore) GetByID(ctx context.Context, id string, includeEntr
 	}
 	return nil, nil
 }
+
+// Test ports model storage-side bounds without changing raw recording fixtures.
+func (m *mockRecordingStore) ReadEntries(ctx context.Context, id string, limit, offset, maxBody int) ([]model.Exchange, bool, error) {
+	if m.readEntriesFn != nil {
+		return m.readEntriesFn(ctx, id, limit, offset, maxBody)
+	}
+	return []model.Exchange{}, false, nil
+}
+func (m *mockRecordingStore) CURLExchanges(ctx context.Context, id, requestID string, index int) ([]model.Exchange, error) {
+	session, err := m.GetByID(ctx, id, true, 0)
+	if err != nil || session == nil {
+		return nil, err
+	}
+	var entries []model.Exchange
+	if index >= 0 {
+		if index < len(session.Entries) {
+			entries = append(entries, session.Entries[index])
+		}
+	} else {
+		for _, entry := range session.Entries {
+			if requestID == "" || entry.RequestID == requestID {
+				entries = append(entries, entry)
+				if len(entries) == 2 {
+					break
+				}
+			}
+		}
+	}
+	return entries, nil
+}
 func (m *mockRecordingStore) GetByIDs(ctx context.Context, ids []string) ([]model.RecordingSession, error) {
 	if m.getByIDsFn != nil {
 		return m.getByIDsFn(ctx, ids)
+	}
+	if m.getByIDFn != nil {
+		var out []model.RecordingSession
+		for _, id := range ids {
+			r, err := m.getByIDFn(ctx, id, false, 0)
+			if err != nil {
+				return nil, err
+			}
+			if r != nil {
+				out = append(out, *r)
+			}
+		}
+		return out, nil
 	}
 	return nil, nil
 }
@@ -48,7 +102,8 @@ func (m *mockRecordingStore) Upsert(ctx context.Context, sess model.RecordingSes
 	}
 	return true, nil
 }
-func (m *mockRecordingStore) List(ctx context.Context, limit, offset int, hostFilter, pathPrefix string) ([]model.RecordingSession, error) {
+func (m *mockRecordingStore) List(ctx context.Context, limit, offset int, filter model.RecordingFilter) ([]model.RecordingSession, error) {
+	hostFilter, pathPrefix := filter.Host, filter.PathPrefix
 	if m.listFn != nil {
 		return m.listFn(ctx, limit, offset, hostFilter, pathPrefix)
 	}
@@ -60,17 +115,22 @@ func (m *mockRecordingStore) Delete(ctx context.Context, id string) (bool, error
 	}
 	return true, nil
 }
-func (m *mockRecordingStore) IsUsedByActiveCampaign(ctx context.Context, id string) (bool, error) {
-	if m.isUsedByActiveCampaignFn != nil {
-		return m.isUsedByActiveCampaignFn(ctx, id)
-	}
-	return false, nil
-}
 func (m *mockRecordingStore) GetTree(ctx context.Context) ([]model.TreeEntry, error) {
 	if m.getTreeFn != nil {
 		return m.getTreeFn(ctx)
 	}
 	return nil, nil
+}
+
+func (m *mockRecordingStore) GetTreePage(ctx context.Context, limit, offset int) ([]model.TreeEntry, error) {
+	rows, err := m.GetTree(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if offset >= len(rows) {
+		return []model.TreeEntry{}, nil
+	}
+	return rows[offset:min(offset+limit, len(rows))], nil
 }
 func (m *mockRecordingStore) DeleteByPrefix(ctx context.Context, scheme, host string, port int, pathPrefix string) (int64, error) {
 	if m.deleteByPrefixFn != nil {
@@ -78,11 +138,28 @@ func (m *mockRecordingStore) DeleteByPrefix(ctx context.Context, scheme, host st
 	}
 	return 0, nil
 }
-func (m *mockRecordingStore) ListAll(ctx context.Context, hostFilter, pathPrefix string) ([]model.RecordingSession, error) {
-	if m.listAllFn != nil {
-		return m.listAllFn(ctx, hostFilter, pathPrefix)
+func (m *mockRecordingStore) WalkExport(ctx context.Context, filter model.RecordingFilter, visit func(model.RecordingSession, *model.Exchange) error) error {
+	hostFilter, pathPrefix := filter.Host, filter.PathPrefix
+	if m.listAllFn == nil {
+		return nil
 	}
-	return nil, nil
+	sessions, err := m.listAllFn(ctx, hostFilter, pathPrefix)
+	if err != nil {
+		return err
+	}
+	for _, session := range sessions {
+		if len(session.Entries) == 0 {
+			if err := visit(session, nil); err != nil {
+				return err
+			}
+		}
+		for i := range session.Entries {
+			if err := visit(session, &session.Entries[i]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type mockCampaignStore struct {
@@ -91,7 +168,7 @@ type mockCampaignStore struct {
 	createWithFilterFn      func(ctx context.Context, c model.Campaign, scheme, host string, port int, pathPrefix string) (int, error)
 	listFn                  func(ctx context.Context, statusFilter string, limit, offset int) ([]model.Campaign, error)
 	addRecordingsByFilterFn func(ctx context.Context, campaignID, scheme, host string, port int, pathPrefix string) (int, error)
-	updateFn                func(ctx context.Context, c model.Campaign) error
+	updateFn                func(ctx context.Context, id string, edit model.CampaignEdit) error
 }
 
 func (m *mockCampaignStore) GetByID(ctx context.Context, id string) (*model.Campaign, error) {
@@ -124,9 +201,9 @@ func (m *mockCampaignStore) AddRecordingsByFilter(ctx context.Context, campaignI
 	}
 	return 0, nil
 }
-func (m *mockCampaignStore) Update(ctx context.Context, c model.Campaign) error {
+func (m *mockCampaignStore) Update(ctx context.Context, id string, _ time.Time, edit model.CampaignEdit) error {
 	if m.updateFn != nil {
-		return m.updateFn(ctx, c)
+		return m.updateFn(ctx, id, edit)
 	}
 	return nil
 }
@@ -162,10 +239,6 @@ func (m *mockFindingStore) CountByType(ctx context.Context, campaignID string) (
 	}
 	return nil, nil
 }
-func (m *mockFindingStore) UpdateFindingGroup(ctx context.Context, id, groupID string) error {
-	return nil
-}
-
 func (m *mockFindingStore) UpdateLLMAnalysis(ctx context.Context, id string, analysisJSON []byte) error {
 	return nil
 }
@@ -192,24 +265,67 @@ func (m *mockHealthChecker) Ping(ctx context.Context) error {
 	return nil
 }
 
-func newTestServer(opts ...func(*ServerConfig)) *Server {
-	cfg := ServerConfig{
+// Fixture-only wiring keeps production constructors free of fallback dependencies.
+type testServerConfig struct {
+	ServerConfig
+	EnvPath     string
+	Artifacts   operations.ArtifactStore
+	ArtifactDir string
+	Crawler     operations.Crawler
+	Engine      *engine.Engine
+}
+
+func newTestServer(t testing.TB, opts ...func(*testServerConfig)) *Server {
+	t.Helper()
+	cfg := testServerConfig{ServerConfig: ServerConfig{
 		Addr:       ":0",
 		Recordings: &mockRecordingStore{},
 		Campaigns:  &mockCampaignStore{},
 		Findings:   &mockFindingStore{},
-		Artifacts:  &mockArtifactStore{},
 		Health:     &mockHealthChecker{},
 		Logger:     zerolog.Nop(),
-	}
+	}, Artifacts: &mockArtifactStore{}}
 	for _, o := range opts {
 		o(&cfg)
 	}
-	return NewServer(cfg)
+	if cfg.Settings == nil {
+		cfg.Settings = settings.New(cfg.EnvPath, nil)
+	}
+	owned := cfg.Operations == nil
+	if owned {
+		deps := operations.Config{Recordings: cfg.Recordings, Campaigns: cfg.Campaigns, Findings: cfg.Findings, Artifacts: cfg.Artifacts, ArtifactDir: cfg.ArtifactDir, Crawler: cfg.Crawler}
+		deps.OnStatisticsError = func(err error) { cfg.Logger.Error().Err(err).Msg("failed to get recordings for stats") }
+		deps.Reports, _ = cfg.Campaigns.(operations.CampaignReportStore)
+		if cfg.Engine != nil {
+			deps.Runner = cfg.Engine
+		}
+		cfg.Operations = operations.NewEphemeral(deps)
+		// Fixture services belong to the test, not the production HTTP server.
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := cfg.Operations.Close(ctx); err != nil {
+				t.Error("fixture operations did not stop", err)
+			}
+		})
+	}
+	server, err := NewServer(cfg.ServerConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Shutdown(ctx); err != nil {
+			_ = server.httpServer.Close()
+			t.Error("fixture HTTP server did not stop", err)
+		}
+	})
+	return server
 }
 
 func TestHealthz_OK(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/healthz", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -226,7 +342,7 @@ func TestHealthz_OK(t *testing.T) {
 }
 
 func TestHealthz_DBError(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Health = &mockHealthChecker{pingFn: func(ctx context.Context) error {
 			return context.DeadlineExceeded
 		}}
@@ -240,7 +356,7 @@ func TestHealthz_DBError(t *testing.T) {
 }
 
 func TestListRecordings_Empty(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/recordings", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -250,7 +366,7 @@ func TestListRecordings_Empty(t *testing.T) {
 }
 
 func TestListRecordings_WithData(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			listFn: func(ctx context.Context, limit, offset int, hostFilter, pathPrefix string) ([]model.RecordingSession, error) {
 				return []model.RecordingSession{{ID: "sess-1"}}, nil
@@ -266,7 +382,7 @@ func TestListRecordings_WithData(t *testing.T) {
 }
 
 func TestGetRecording_NotFound(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/recordings/99999999-9999-9999-9999-999999999999", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -276,7 +392,7 @@ func TestGetRecording_NotFound(t *testing.T) {
 }
 
 func TestGetRecording_Found(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			getByIDFn: func(ctx context.Context, id string, includeEntries bool, maxBodyBytes int) (*model.RecordingSession, error) {
 				return &model.RecordingSession{ID: id}, nil
@@ -292,7 +408,7 @@ func TestGetRecording_Found(t *testing.T) {
 }
 
 func TestDeleteRecording_Success(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("DELETE", "/api/v1/recordings/22222222-2222-2222-2222-222222222222", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -302,10 +418,10 @@ func TestDeleteRecording_Success(t *testing.T) {
 }
 
 func TestDeleteRecording_InUse(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
-			isUsedByActiveCampaignFn: func(ctx context.Context, id string) (bool, error) {
-				return true, nil
+			deleteFn: func(ctx context.Context, id string) (bool, error) {
+				return false, model.ErrRecordingsInUse
 			},
 		}
 	})
@@ -318,7 +434,7 @@ func TestDeleteRecording_InUse(t *testing.T) {
 }
 
 func TestDeleteRecording_NotFound(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			deleteFn: func(ctx context.Context, id string) (bool, error) {
 				return false, nil
@@ -334,8 +450,8 @@ func TestDeleteRecording_NotFound(t *testing.T) {
 }
 
 func TestImportRecordings_Success(t *testing.T) {
-	srv := newTestServer()
-	body := `{"sessions":[{"id":"s1","entries":[]}]}`
+	srv := newTestServer(t)
+	body := `{"sessions":[{"id":"bb900000-0000-4000-8000-000000000001","entries":[]}]}`
 	req := httptest.NewRequest("POST", "/api/v1/recordings/import", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -346,7 +462,7 @@ func TestImportRecordings_Success(t *testing.T) {
 }
 
 func TestImportRecordings_EmptySessions(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	body := `{"sessions":[]}`
 	req := httptest.NewRequest("POST", "/api/v1/recordings/import", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -358,7 +474,7 @@ func TestImportRecordings_EmptySessions(t *testing.T) {
 }
 
 func TestImportRecordings_InvalidBody(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("POST", "/api/v1/recordings/import", strings.NewReader("not json"))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -369,8 +485,8 @@ func TestImportRecordings_InvalidBody(t *testing.T) {
 }
 
 func TestImportRecordings_DuplicateIDs(t *testing.T) {
-	srv := newTestServer()
-	body := `{"sessions":[{"id":"s1"},{"id":"s1"}]}`
+	srv := newTestServer(t)
+	body := `{"sessions":[{"id":"bb900000-0000-4000-8000-000000000001"},{"id":"bb900000-0000-4000-8000-000000000001"}]}`
 	req := httptest.NewRequest("POST", "/api/v1/recordings/import", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -381,8 +497,8 @@ func TestImportRecordings_DuplicateIDs(t *testing.T) {
 }
 
 func TestImportRecordings_WrongContentType(t *testing.T) {
-	srv := newTestServer()
-	body := `{"sessions":[{"id":"s1"}]}`
+	srv := newTestServer(t)
+	body := `{"sessions":[{"id":"bb900000-0000-4000-8000-000000000001"}]}`
 	req := httptest.NewRequest("POST", "/api/v1/recordings/import", strings.NewReader(body))
 	req.Header.Set("Content-Type", "text/plain")
 	w := httptest.NewRecorder()
@@ -393,14 +509,14 @@ func TestImportRecordings_WrongContentType(t *testing.T) {
 }
 
 func TestImportRecordings_Skipped(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			upsertFn: func(ctx context.Context, sess model.RecordingSession) (bool, error) {
 				return false, nil // not inserted -> skipped
 			},
 		}
 	})
-	body := `{"sessions":[{"id":"s1"}]}`
+	body := `{"sessions":[{"id":"bb900000-0000-4000-8000-000000000001"}]}`
 	req := httptest.NewRequest("POST", "/api/v1/recordings/import", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -418,7 +534,7 @@ func TestImportRecordings_Skipped(t *testing.T) {
 }
 
 func TestListCampaigns_Empty(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/campaigns", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -428,7 +544,7 @@ func TestListCampaigns_Empty(t *testing.T) {
 }
 
 func TestListCampaigns_WithData(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			listFn: func(ctx context.Context, statusFilter string, limit, offset int) ([]model.Campaign, error) {
 				return []model.Campaign{{ID: "c1"}}, nil
@@ -444,7 +560,7 @@ func TestListCampaigns_WithData(t *testing.T) {
 }
 
 func TestGetCampaign_NotFound(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/campaigns/99999999-9999-9999-9999-999999999999", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -454,7 +570,7 @@ func TestGetCampaign_NotFound(t *testing.T) {
 }
 
 func TestGetCampaign_Found(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
 				return &model.Campaign{ID: id, Status: model.CampaignCreated}, nil
@@ -470,7 +586,7 @@ func TestGetCampaign_Found(t *testing.T) {
 }
 
 func TestCreateCampaign_Success(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			getByIDFn: func(ctx context.Context, id string, _ bool, _ int) (*model.RecordingSession, error) {
 				return &model.RecordingSession{ID: id}, nil
@@ -479,17 +595,22 @@ func TestCreateCampaign_Success(t *testing.T) {
 	})
 	body := validCampaignBody()
 	req := httptest.NewRequest("POST", "/api/v1/campaigns", strings.NewReader(body))
+	req.Header.Set("Idempotency-Key", t.Name())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
-	if w.Code != 201 {
-		t.Errorf("status = %d, want 201, body = %s", w.Code, w.Body.String())
+	if w.Code != 202 {
+		t.Errorf("status = %d, want 202, body = %s", w.Code, w.Body.String())
+	}
+	if done := pollCampaignReceipt(t, srv, decodeCampaignReceipt(t, w).ID); done.Status != "COMPLETED" {
+		t.Fatal(done)
 	}
 }
 
 func TestCreateCampaign_InvalidBody(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("POST", "/api/v1/campaigns", strings.NewReader("bad"))
+	req.Header.Set("Idempotency-Key", t.Name())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -499,9 +620,10 @@ func TestCreateCampaign_InvalidBody(t *testing.T) {
 }
 
 func TestCreateCampaign_NoRecordings(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	body := `{"name":"test","recording_ids":[],"config":{"target":{"base_url":"http://localhost"}}}`
 	req := httptest.NewRequest("POST", "/api/v1/campaigns", strings.NewReader(body))
+	req.Header.Set("Idempotency-Key", t.Name())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -511,9 +633,10 @@ func TestCreateCampaign_NoRecordings(t *testing.T) {
 }
 
 func TestCreateCampaign_RecordingNotFound(t *testing.T) {
-	srv := newTestServer()
-	body := `{"name":"test","recording_ids":["r1"],"config":{"target":{"base_url":"http://localhost"}}}`
+	srv := newTestServer(t)
+	body := `{"name":"test","recording_ids":["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],"config":{"target":{"base_url":"http://localhost"}}}`
 	req := httptest.NewRequest("POST", "/api/v1/campaigns", strings.NewReader(body))
+	req.Header.Set("Idempotency-Key", t.Name())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -523,7 +646,7 @@ func TestCreateCampaign_RecordingNotFound(t *testing.T) {
 }
 
 func TestGetCampaignStats_NotFound(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/campaigns/11111111-1111-1111-1111-111111111111/stats", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -534,7 +657,7 @@ func TestGetCampaignStats_NotFound(t *testing.T) {
 
 func TestGetCampaignStats_Found(t *testing.T) {
 	now := time.Now()
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
 				return &model.Campaign{
@@ -542,7 +665,7 @@ func TestGetCampaignStats_Found(t *testing.T) {
 					Status:       model.CampaignRunning,
 					StartedAt:    &now,
 					TestsDone:    100,
-					RecordingIDs: []string{"r1"},
+					RecordingIDs: []string{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
 				}, nil
 			},
 		}
@@ -569,7 +692,7 @@ func TestGetCampaignStats_Found(t *testing.T) {
 }
 
 func TestGetCampaignConfig_NotFound(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/campaigns/11111111-1111-1111-1111-111111111111/config", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -579,7 +702,7 @@ func TestGetCampaignConfig_NotFound(t *testing.T) {
 }
 
 func TestGetCampaignConfig_Found(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
 				return &model.Campaign{
@@ -598,7 +721,7 @@ func TestGetCampaignConfig_Found(t *testing.T) {
 }
 
 func TestGetCampaignFindings_Empty(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = campaignExistsStore()
 	})
 	req := httptest.NewRequest("GET", "/api/v1/campaigns/11111111-1111-1111-1111-111111111111/findings", nil)
@@ -610,7 +733,7 @@ func TestGetCampaignFindings_Empty(t *testing.T) {
 }
 
 func TestGetCampaignFindings_WithData(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = campaignExistsStore()
 		cfg.Findings = &mockFindingStore{
 			listAllFn: func(ctx context.Context, campaignID, typeFilter, statusFilter string, since *time.Time, limit, offset int) ([]model.Finding, error) {
@@ -627,7 +750,7 @@ func TestGetCampaignFindings_WithData(t *testing.T) {
 }
 
 func TestListFindings_Empty(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/findings", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -637,7 +760,7 @@ func TestListFindings_Empty(t *testing.T) {
 }
 
 func TestListFindings_WithData(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Findings = &mockFindingStore{
 			listAllFn: func(ctx context.Context, campaignID, typeFilter, statusFilter string, since *time.Time, limit, offset int) ([]model.Finding, error) {
 				return []model.Finding{{ID: "f1"}}, nil
@@ -653,7 +776,7 @@ func TestListFindings_WithData(t *testing.T) {
 }
 
 func TestListFindings_WithSinceParam(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/findings?since=2024-01-01T00:00:00Z", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -664,7 +787,7 @@ func TestListFindings_WithSinceParam(t *testing.T) {
 }
 
 func TestListFindings_WithInvalidSince(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/findings?since=not-a-date", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -678,7 +801,7 @@ func TestListFindings_WithInvalidSince(t *testing.T) {
 }
 
 func TestGetFinding_NotFound(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/findings/33333333-3333-3333-3333-333333333333", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -688,7 +811,7 @@ func TestGetFinding_NotFound(t *testing.T) {
 }
 
 func TestGetFinding_Found(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Findings = &mockFindingStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Finding, error) {
 				return &model.Finding{ID: id}, nil
@@ -704,7 +827,7 @@ func TestGetFinding_Found(t *testing.T) {
 }
 
 func TestGetFindingArtifact_NotFound(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/findings/33333333-3333-3333-3333-333333333333/artifact", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -714,7 +837,7 @@ func TestGetFindingArtifact_NotFound(t *testing.T) {
 }
 
 func TestGetFindingArtifact_FileReadError(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Artifacts = &mockArtifactStore{
 			getByFindingIDFn: func(ctx context.Context, findingID string) (*model.Artifact, error) {
 				return &model.Artifact{ID: "a1", FilePath: "nonexistent.json"}, nil
@@ -731,7 +854,7 @@ func TestGetFindingArtifact_FileReadError(t *testing.T) {
 }
 
 func TestReproduceFinding_NotFound(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("POST", "/api/v1/findings/33333333-3333-3333-3333-333333333333/reproduce", strings.NewReader(`{"runs":3}`))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -742,7 +865,7 @@ func TestReproduceFinding_NotFound(t *testing.T) {
 }
 
 func TestReproduceFinding_InvalidRuns(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Findings = &mockFindingStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Finding, error) {
 				return &model.Finding{ID: id}, nil
@@ -759,7 +882,7 @@ func TestReproduceFinding_InvalidRuns(t *testing.T) {
 }
 
 func TestReproduceFinding_AlreadyQueued(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Findings = &mockFindingStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Finding, error) {
 				return &model.Finding{ID: id, ReproduceStatus: "ENQUEUED"}, nil
@@ -776,7 +899,7 @@ func TestReproduceFinding_AlreadyQueued(t *testing.T) {
 }
 
 func TestReproduceFinding_Success(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Findings = &mockFindingStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Finding, error) {
 				return &model.Finding{ID: id}, nil
@@ -793,15 +916,15 @@ func TestReproduceFinding_Success(t *testing.T) {
 }
 
 func TestReproduceFinding_DefaultRuns(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Findings = &mockFindingStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Finding, error) {
 				return &model.Finding{ID: id}, nil
 			},
 		}
 	})
-	// Send body that fails binding so default runs=3 is used
-	req := httptest.NewRequest("POST", "/api/v1/findings/33333333-3333-3333-3333-333333333333/reproduce", strings.NewReader(`not json`))
+	// An omitted body selects the default; malformed JSON must be rejected.
+	req := httptest.NewRequest("POST", "/api/v1/findings/33333333-3333-3333-3333-333333333333/reproduce", nil)
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -811,7 +934,7 @@ func TestReproduceFinding_DefaultRuns(t *testing.T) {
 }
 
 func TestSpaHandler_NoWebFS(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/ui/", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -826,7 +949,7 @@ func TestSpaHandler_WithWebFS(t *testing.T) {
 		"assets/app.js":    &fstest.MapFile{Data: []byte("console.log('hi')")},
 		"assets/style.css": &fstest.MapFile{Data: []byte("body{}")},
 	}
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.WebFS = fs.FS(webFS)
 	})
 
@@ -906,7 +1029,7 @@ func TestContentTypeByExt(t *testing.T) {
 }
 
 func TestRequestIDMiddleware_Generates(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/healthz", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -916,7 +1039,7 @@ func TestRequestIDMiddleware_Generates(t *testing.T) {
 }
 
 func TestRequestIDMiddleware_PreservesExisting(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/healthz", nil)
 	req.Header.Set("X-Request-ID", "custom-id-123")
 	w := httptest.NewRecorder()
@@ -927,7 +1050,7 @@ func TestRequestIDMiddleware_PreservesExisting(t *testing.T) {
 }
 
 func TestRootRedirect(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -937,7 +1060,7 @@ func TestRootRedirect(t *testing.T) {
 }
 
 func TestNewServer(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	if srv == nil {
 		t.Fatal("expected non-nil server")
 	}
@@ -945,7 +1068,7 @@ func TestNewServer(t *testing.T) {
 
 // validCampaignBody returns a JSON body for creating a campaign with valid config.
 func validCampaignBody() string {
-	return `{"name":"test","recording_ids":["r1"],"config":{"target":{"base_url":"http://localhost"},"limits":{"workers":2,"rps":10,"req_timeout_ms":5000,"max_tests":100},"mutations":{"intensity":0.5}}}`
+	return `{"name":"test","recording_ids":["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],"config":{"target":{"base_url":"http://localhost"},"limits":{"workers":2,"rps":10,"req_timeout_ms":5000,"max_tests":100},"mutations":{"intensity":0.5}}}`
 }
 
 // campaignExistsStore returns a mockCampaignStore where GetByID always returns a campaign.
@@ -958,75 +1081,50 @@ func campaignExistsStore() *mockCampaignStore {
 }
 
 func TestStartCampaign_NotFound(t *testing.T) {
-	srv := newTestServer()
-	req := httptest.NewRequest("POST", "/api/v1/campaigns/11111111-1111-1111-1111-111111111111/start", nil)
-	w := httptest.NewRecorder()
-	srv.router.ServeHTTP(w, req)
-	if w.Code != 404 {
-		t.Errorf("status = %d, want 404", w.Code)
-	}
+	srv := newTestServer(t)
+	assertCampaignCommandFailure(t, srv, "start", "NOT_FOUND")
 }
 
 func TestStartCampaign_AlreadyRunning(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
 				return &model.Campaign{ID: id, Status: model.CampaignRunning}, nil
 			},
 		}
 	})
-	req := httptest.NewRequest("POST", "/api/v1/campaigns/11111111-1111-1111-1111-111111111111/start", nil)
-	w := httptest.NewRecorder()
-	srv.router.ServeHTTP(w, req)
-	if w.Code != 409 {
-		t.Errorf("status = %d, want 409", w.Code)
-	}
+	assertCampaignCommandFailure(t, srv, "start", "ALREADY_RUNNING")
 }
 
 func TestStartCampaign_InvalidState(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
 				return &model.Campaign{ID: id, Status: model.CampaignStopping}, nil
 			},
 		}
 	})
-	req := httptest.NewRequest("POST", "/api/v1/campaigns/11111111-1111-1111-1111-111111111111/start", nil)
-	w := httptest.NewRecorder()
-	srv.router.ServeHTTP(w, req)
-	if w.Code != 422 {
-		t.Errorf("status = %d, want 422", w.Code)
-	}
+	assertCampaignCommandFailure(t, srv, "start", "INVALID_STATE")
 }
 
 func TestStopCampaign_NotFound(t *testing.T) {
-	srv := newTestServer()
-	req := httptest.NewRequest("POST", "/api/v1/campaigns/11111111-1111-1111-1111-111111111111/stop", nil)
-	w := httptest.NewRecorder()
-	srv.router.ServeHTTP(w, req)
-	if w.Code != 404 {
-		t.Errorf("status = %d, want 404", w.Code)
-	}
+	srv := newTestServer(t)
+	assertCampaignCommandFailure(t, srv, "stop", "NOT_FOUND")
 }
 
 func TestStopCampaign_NotRunning(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
 				return &model.Campaign{ID: id, Status: model.CampaignCreated}, nil
 			},
 		}
 	})
-	req := httptest.NewRequest("POST", "/api/v1/campaigns/11111111-1111-1111-1111-111111111111/stop", nil)
-	w := httptest.NewRecorder()
-	srv.router.ServeHTTP(w, req)
-	if w.Code != 409 {
-		t.Errorf("status = %d, want 409", w.Code)
-	}
+	assertCampaignCommandFailure(t, srv, "stop", "NOT_RUNNING")
 }
 
 func TestStreamCampaignStats_NotFound(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/campaigns/11111111-1111-1111-1111-111111111111/stream", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -1036,7 +1134,7 @@ func TestStreamCampaignStats_NotFound(t *testing.T) {
 }
 
 func TestStreamCampaignStats_TerminalStatus(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
 				return &model.Campaign{
@@ -1062,10 +1160,10 @@ func TestStreamCampaignStats_TerminalStatus(t *testing.T) {
 	}
 }
 
-func TestDeleteRecording_CheckError(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+func TestDeleteRecording_StorageTimeout(t *testing.T) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
-			isUsedByActiveCampaignFn: func(ctx context.Context, id string) (bool, error) {
+			deleteFn: func(ctx context.Context, id string) (bool, error) {
 				return false, context.DeadlineExceeded
 			},
 		}
@@ -1079,14 +1177,14 @@ func TestDeleteRecording_CheckError(t *testing.T) {
 }
 
 func TestImportRecordings_UpsertError(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			upsertFn: func(ctx context.Context, sess model.RecordingSession) (bool, error) {
 				return false, context.DeadlineExceeded
 			},
 		}
 	})
-	body := `{"sessions":[{"id":"s1"}]}`
+	body := `{"sessions":[{"id":"bb900000-0000-4000-8000-000000000001"}]}`
 	req := httptest.NewRequest("POST", "/api/v1/recordings/import", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -1104,10 +1202,10 @@ func TestImportRecordings_UpsertError(t *testing.T) {
 }
 
 func TestListRecordings_Error(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			listFn: func(ctx context.Context, limit, offset int, hostFilter, pathPrefix string) ([]model.RecordingSession, error) {
-				return nil, context.DeadlineExceeded
+				return nil, errors.New("fixture storage failure")
 			},
 		}
 	})
@@ -1120,10 +1218,10 @@ func TestListRecordings_Error(t *testing.T) {
 }
 
 func TestGetRecording_Error(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			getByIDFn: func(ctx context.Context, id string, includeEntries bool, maxBodyBytes int) (*model.RecordingSession, error) {
-				return nil, context.DeadlineExceeded
+				return nil, errors.New("fixture storage failure")
 			},
 		}
 	})
@@ -1136,10 +1234,10 @@ func TestGetRecording_Error(t *testing.T) {
 }
 
 func TestListCampaigns_Error(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			listFn: func(ctx context.Context, statusFilter string, limit, offset int) ([]model.Campaign, error) {
-				return nil, context.DeadlineExceeded
+				return nil, errors.New("fixture storage failure")
 			},
 		}
 	})
@@ -1152,10 +1250,10 @@ func TestListCampaigns_Error(t *testing.T) {
 }
 
 func TestGetCampaign_Error(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
-				return nil, context.DeadlineExceeded
+				return nil, errors.New("fixture storage failure")
 			},
 		}
 	})
@@ -1168,11 +1266,11 @@ func TestGetCampaign_Error(t *testing.T) {
 }
 
 func TestGetCampaignFindings_Error(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = campaignExistsStore()
 		cfg.Findings = &mockFindingStore{
 			listAllFn: func(ctx context.Context, campaignID, typeFilter, statusFilter string, since *time.Time, limit, offset int) ([]model.Finding, error) {
-				return nil, context.DeadlineExceeded
+				return nil, errors.New("fixture storage failure")
 			},
 		}
 	})
@@ -1185,10 +1283,10 @@ func TestGetCampaignFindings_Error(t *testing.T) {
 }
 
 func TestListFindings_Error(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Findings = &mockFindingStore{
 			listAllFn: func(ctx context.Context, campaignID, typeFilter, statusFilter string, since *time.Time, limit, offset int) ([]model.Finding, error) {
-				return nil, context.DeadlineExceeded
+				return nil, errors.New("fixture storage failure")
 			},
 		}
 	})
@@ -1201,10 +1299,10 @@ func TestListFindings_Error(t *testing.T) {
 }
 
 func TestGetFinding_Error(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Findings = &mockFindingStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Finding, error) {
-				return nil, context.DeadlineExceeded
+				return nil, errors.New("fixture storage failure")
 			},
 		}
 	})
@@ -1217,7 +1315,7 @@ func TestGetFinding_Error(t *testing.T) {
 }
 
 func TestGetFindingArtifact_Error(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Artifacts = &mockArtifactStore{
 			getByFindingIDFn: func(ctx context.Context, findingID string) (*model.Artifact, error) {
 				return nil, context.DeadlineExceeded
@@ -1233,13 +1331,13 @@ func TestGetFindingArtifact_Error(t *testing.T) {
 }
 
 func TestReproduceFinding_UpdateError(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Findings = &mockFindingStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Finding, error) {
 				return &model.Finding{ID: id}, nil
 			},
 			updateReproduceStatusFn: func(ctx context.Context, id, status string, runs int) error {
-				return context.DeadlineExceeded
+				return errors.New("fixture storage failure")
 			},
 		}
 	})
@@ -1253,7 +1351,7 @@ func TestReproduceFinding_UpdateError(t *testing.T) {
 }
 
 func TestCreateCampaign_CreateError(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			getByIDFn: func(ctx context.Context, id string, _ bool, _ int) (*model.RecordingSession, error) {
 				return &model.RecordingSession{ID: id}, nil
@@ -1267,24 +1365,27 @@ func TestCreateCampaign_CreateError(t *testing.T) {
 	})
 	body := validCampaignBody()
 	req := httptest.NewRequest("POST", "/api/v1/campaigns", strings.NewReader(body))
+	req.Header.Set("Idempotency-Key", t.Name())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
-	if w.Code != 500 {
-		t.Errorf("status = %d, want 500", w.Code)
+	done := pollCampaignReceipt(t, srv, decodeCampaignReceipt(t, w).ID)
+	if done.Status != "FAILED" || done.ErrorCode != "CREATE_FAILED" {
+		t.Fatal(done)
 	}
 }
 
 func TestCreateCampaign_RecordingCheckError(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			getByIDFn: func(ctx context.Context, id string, _ bool, _ int) (*model.RecordingSession, error) {
 				return nil, context.DeadlineExceeded
 			},
 		}
 	})
-	body := `{"name":"test","recording_ids":["r1"],"config":{"target":{"base_url":"http://localhost"}}}`
+	body := `{"name":"test","recording_ids":["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],"config":{"target":{"base_url":"http://localhost"}}}`
 	req := httptest.NewRequest("POST", "/api/v1/campaigns", strings.NewReader(body))
+	req.Header.Set("Idempotency-Key", t.Name())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -1294,7 +1395,7 @@ func TestCreateCampaign_RecordingCheckError(t *testing.T) {
 }
 
 func TestDeleteRecording_DeleteError(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			deleteFn: func(ctx context.Context, id string) (bool, error) {
 				return false, context.DeadlineExceeded
@@ -1310,10 +1411,10 @@ func TestDeleteRecording_DeleteError(t *testing.T) {
 }
 
 func TestGetCampaignStats_Error(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
-				return nil, context.DeadlineExceeded
+				return nil, errors.New("fixture storage failure")
 			},
 		}
 	})
@@ -1326,10 +1427,10 @@ func TestGetCampaignStats_Error(t *testing.T) {
 }
 
 func TestGetCampaignConfig_Error(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
-				return nil, context.DeadlineExceeded
+				return nil, errors.New("fixture storage failure")
 			},
 		}
 	})
@@ -1346,7 +1447,7 @@ func TestSpaHandler_CSSAsset(t *testing.T) {
 		"index.html":       &fstest.MapFile{Data: []byte("<html></html>")},
 		"assets/style.css": &fstest.MapFile{Data: []byte("body{}")},
 	}
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.WebFS = fs.FS(webFS)
 	})
 	req := httptest.NewRequest("GET", "/ui/assets/style.css", nil)
@@ -1362,7 +1463,7 @@ func TestSpaHandler_CSSAsset(t *testing.T) {
 }
 
 func TestParsePagination_Defaults(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			listFn: func(ctx context.Context, limit, offset int, hostFilter, pathPrefix string) ([]model.RecordingSession, error) {
 				if limit != 50 {
@@ -1381,7 +1482,7 @@ func TestParsePagination_Defaults(t *testing.T) {
 }
 
 func TestParsePagination_Custom(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			listFn: func(ctx context.Context, limit, offset int, hostFilter, pathPrefix string) ([]model.RecordingSession, error) {
 				if limit != 10 {
@@ -1400,7 +1501,7 @@ func TestParsePagination_Custom(t *testing.T) {
 }
 
 func TestParsePagination_LimitCap(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			listFn: func(ctx context.Context, limit, offset int, hostFilter, pathPrefix string) ([]model.RecordingSession, error) {
 				if limit != 50 {
@@ -1416,7 +1517,7 @@ func TestParsePagination_LimitCap(t *testing.T) {
 }
 
 func TestMetricsEndpoint(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/metrics", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -1432,7 +1533,7 @@ func TestGetFindingArtifact_Success(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.ArtifactDir = dir
 		cfg.Artifacts = &mockArtifactStore{
 			getByFindingIDFn: func(ctx context.Context, findingID string) (*model.Artifact, error) {
@@ -1449,29 +1550,31 @@ func TestGetFindingArtifact_Success(t *testing.T) {
 }
 
 func TestGetRecording_WithIncludeEntries(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
-			getByIDFn: func(ctx context.Context, id string, includeEntries bool, maxBodyBytes int) (*model.RecordingSession, error) {
-				if !includeEntries {
-					t.Error("expected includeEntries=true")
-				}
-				if maxBodyBytes != 1024 {
-					t.Errorf("maxBodyBytes = %d, want 1024", maxBodyBytes)
+			getByIDFn: func(_ context.Context, id string, entries bool, maxBody int) (*model.RecordingSession, error) {
+				if entries || maxBody != 0 {
+					t.Error("metadata read loaded exchange history")
 				}
 				return &model.RecordingSession{ID: id}, nil
 			},
+			readEntriesFn: func(_ context.Context, _ string, limit, offset, maxBody int) ([]model.Exchange, bool, error) {
+				if limit != 50 || offset != 0 || maxBody != 1024 {
+					t.Error("incorrect preview bounds", limit, offset, maxBody)
+				}
+				return []model.Exchange{{RequestID: "preview"}}, false, nil
+			},
 		}
 	})
-	req := httptest.NewRequest("GET", "/api/v1/recordings/22222222-2222-2222-2222-222222222222?include_entries=true&max_body_bytes=1024", nil)
 	w := httptest.NewRecorder()
-	srv.router.ServeHTTP(w, req)
-	if w.Code != 200 {
-		t.Errorf("status = %d, want 200", w.Code)
+	srv.router.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/recordings/22222222-2222-2222-2222-222222222222?include_entries=true&max_body_bytes=1024", nil))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "preview") {
+		t.Fatal(w.Code, w.Body.String())
 	}
 }
 
 func TestGetCampaignFindings_WithFilters(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = campaignExistsStore()
 		cfg.Findings = &mockFindingStore{
 			listAllFn: func(ctx context.Context, campaignID, typeFilter, statusFilter string, since *time.Time, limit, offset int) ([]model.Finding, error) {
@@ -1494,7 +1597,7 @@ func TestGetCampaignFindings_WithFilters(t *testing.T) {
 }
 
 func TestGetCampaignFindings_WithInvalidSince(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = campaignExistsStore()
 	})
 	req := httptest.NewRequest("GET", "/api/v1/campaigns/11111111-1111-1111-1111-111111111111/findings?since=invalid-date", nil)
@@ -1510,7 +1613,7 @@ func TestGetCampaignFindings_WithInvalidSince(t *testing.T) {
 }
 
 func TestReproduceFinding_AlreadyRunning(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Findings = &mockFindingStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Finding, error) {
 				return &model.Finding{ID: id, ReproduceStatus: "RUNNING"}, nil
@@ -1527,10 +1630,10 @@ func TestReproduceFinding_AlreadyRunning(t *testing.T) {
 }
 
 func TestReproduceFinding_GetError(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Findings = &mockFindingStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Finding, error) {
-				return nil, context.DeadlineExceeded
+				return nil, errors.New("fixture storage failure")
 			},
 		}
 	})
@@ -1544,42 +1647,32 @@ func TestReproduceFinding_GetError(t *testing.T) {
 }
 
 func TestStartCampaign_GetError(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
 				return nil, context.DeadlineExceeded
 			},
 		}
 	})
-	req := httptest.NewRequest("POST", "/api/v1/campaigns/11111111-1111-1111-1111-111111111111/start", nil)
-	w := httptest.NewRecorder()
-	srv.router.ServeHTTP(w, req)
-	if w.Code != 500 {
-		t.Errorf("status = %d, want 500", w.Code)
-	}
+	assertCampaignCommandFailure(t, srv, "start", "TIMEOUT")
 }
 
 func TestStopCampaign_GetError(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
 				return nil, context.DeadlineExceeded
 			},
 		}
 	})
-	req := httptest.NewRequest("POST", "/api/v1/campaigns/11111111-1111-1111-1111-111111111111/stop", nil)
-	w := httptest.NewRecorder()
-	srv.router.ServeHTTP(w, req)
-	if w.Code != 500 {
-		t.Errorf("status = %d, want 500", w.Code)
-	}
+	assertCampaignCommandFailure(t, srv, "stop", "TIMEOUT")
 }
 
 func TestStreamCampaignStats_GetError(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
-				return nil, context.DeadlineExceeded
+				return nil, errors.New("fixture storage failure")
 			},
 		}
 	})
@@ -1592,7 +1685,7 @@ func TestStreamCampaignStats_GetError(t *testing.T) {
 }
 
 func TestGetCampaignStats_FindingsError(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
 				return &model.Campaign{ID: id, Status: model.CampaignRunning}, nil
@@ -1600,7 +1693,7 @@ func TestGetCampaignStats_FindingsError(t *testing.T) {
 		}
 		cfg.Findings = &mockFindingStore{
 			countByTypeFn: func(ctx context.Context, campaignID string) (map[model.FindingType]int, error) {
-				return nil, context.DeadlineExceeded
+				return nil, errors.New("fixture storage failure")
 			},
 		}
 	})
@@ -1614,7 +1707,7 @@ func TestGetCampaignStats_FindingsError(t *testing.T) {
 
 func TestGetCampaignStats_AllFindingTypes(t *testing.T) {
 	now := time.Now()
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
 				return &model.Campaign{
@@ -1649,7 +1742,7 @@ func TestGetCampaignStats_FinishedTestsPerSecFrozen(t *testing.T) {
 	// Simulate a campaign that ran for 10 seconds then finished 60 seconds ago.
 	startedAt := time.Now().Add(-70 * time.Second)
 	finishedAt := time.Now().Add(-60 * time.Second)
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
 				return &model.Campaign{
@@ -1727,7 +1820,7 @@ func TestClassifyDBError_Unknown(t *testing.T) {
 }
 
 func TestExportRecordings_Empty(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			listAllFn: func(ctx context.Context, hostFilter, pathPrefix string) ([]model.RecordingSession, error) {
 				return []model.RecordingSession{}, nil
@@ -1747,7 +1840,7 @@ func TestExportRecordings_Empty(t *testing.T) {
 
 func TestExportRecordings_WithFilter(t *testing.T) {
 	var capturedHost, capturedPath string
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			listAllFn: func(ctx context.Context, hostFilter, pathPrefix string) ([]model.RecordingSession, error) {
 				capturedHost = hostFilter
@@ -1771,7 +1864,7 @@ func TestExportRecordings_WithFilter(t *testing.T) {
 }
 
 func TestExportRecordings_Error(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			listAllFn: func(ctx context.Context, hostFilter, pathPrefix string) ([]model.RecordingSession, error) {
 				return nil, errors.New("db error")
@@ -1787,7 +1880,7 @@ func TestExportRecordings_Error(t *testing.T) {
 }
 
 func TestGetRecordingsTree_OK(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			getTreeFn: func(ctx context.Context) ([]model.TreeEntry, error) {
 				return []model.TreeEntry{
@@ -1803,7 +1896,7 @@ func TestGetRecordingsTree_OK(t *testing.T) {
 	if w.Code != 200 {
 		t.Errorf("status = %d, want 200", w.Code)
 	}
-	var tree []treeOrigin
+	var tree []operations.RecordingOrigin
 	if err := json.Unmarshal(w.Body.Bytes(), &tree); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -1816,7 +1909,7 @@ func TestGetRecordingsTree_OK(t *testing.T) {
 }
 
 func TestGetRecordingsTree_Error(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			getTreeFn: func(ctx context.Context) ([]model.TreeEntry, error) {
 				return nil, errors.New("db error")
@@ -1832,7 +1925,7 @@ func TestGetRecordingsTree_Error(t *testing.T) {
 }
 
 func TestGetRecordingsTree_Empty(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			getTreeFn: func(ctx context.Context) ([]model.TreeEntry, error) {
 				return nil, nil
@@ -1852,7 +1945,10 @@ func TestBuildTree_MultipleOrigins(t *testing.T) {
 		{Scheme: "http", Host: "a.com", Port: 80, Path: "/x", Count: 1},
 		{Scheme: "https", Host: "b.com", Port: 443, Path: "/y", Count: 2},
 	}
-	tree := buildTree(entries)
+	tree, err := operations.BuildRecordingTree(context.Background(), entries)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(tree) != 2 {
 		t.Fatalf("expected 2 origins, got %d", len(tree))
 	}
@@ -1864,7 +1960,10 @@ func TestBuildTree_NestedPaths(t *testing.T) {
 		{Scheme: "https", Host: "api.com", Port: 443, Path: "/api/v1/orders", Count: 2},
 		{Scheme: "https", Host: "api.com", Port: 443, Path: "/health", Count: 1},
 	}
-	tree := buildTree(entries)
+	tree, err := operations.BuildRecordingTree(context.Background(), entries)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(tree) != 1 {
 		t.Fatalf("expected 1 origin, got %d", len(tree))
 	}
@@ -1873,27 +1972,8 @@ func TestBuildTree_NestedPaths(t *testing.T) {
 	}
 }
 
-func TestSplitPath(t *testing.T) {
-	tests := []struct {
-		path string
-		want int
-	}{
-		{"/api/v1/users", 3},
-		{"/", 0},
-		{"", 0},
-		{"/a", 1},
-		{"///multiple///slashes///", 2},
-	}
-	for _, tt := range tests {
-		segs := splitPath(tt.path)
-		if len(segs) != tt.want {
-			t.Errorf("splitPath(%q) = %d segments, want %d", tt.path, len(segs), tt.want)
-		}
-	}
-}
-
 func TestDeleteRecordingsByPrefix_MissingParams(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("DELETE", "/api/v1/recordings/by-prefix", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -1903,7 +1983,7 @@ func TestDeleteRecordingsByPrefix_MissingParams(t *testing.T) {
 }
 
 func TestDeleteRecordingsByPrefix_InvalidPort(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("DELETE", "/api/v1/recordings/by-prefix?scheme=http&host=a.com&port=abc", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -1913,7 +1993,7 @@ func TestDeleteRecordingsByPrefix_InvalidPort(t *testing.T) {
 }
 
 func TestDeleteRecordingsByPrefix_OK(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			deleteByPrefixFn: func(ctx context.Context, scheme, host string, port int, pathPrefix string) (int64, error) {
 				return 3, nil
@@ -1929,7 +2009,7 @@ func TestDeleteRecordingsByPrefix_OK(t *testing.T) {
 }
 
 func TestAddRecordingsToCampaign_NotFound(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	body := strings.NewReader(`{"scheme":"http","host":"a.com","port":80}`)
 	req := httptest.NewRequest("POST", "/api/v1/campaigns/11111111-1111-1111-1111-111111111111/recordings", body)
 	req.Header.Set("Content-Type", "application/json")
@@ -1941,7 +2021,7 @@ func TestAddRecordingsToCampaign_NotFound(t *testing.T) {
 }
 
 func TestAddRecordingsToCampaign_ActiveCampaign(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
 				return &model.Campaign{ID: id, Status: model.CampaignRunning}, nil
@@ -1959,7 +2039,7 @@ func TestAddRecordingsToCampaign_ActiveCampaign(t *testing.T) {
 }
 
 func TestAddRecordingsToCampaign_OK(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = &mockCampaignStore{
 			getByIDFn: func(ctx context.Context, id string) (*model.Campaign, error) {
 				return &model.Campaign{ID: id, Status: model.CampaignCreated}, nil
@@ -1980,7 +2060,7 @@ func TestAddRecordingsToCampaign_OK(t *testing.T) {
 }
 
 func TestAddRecordingsToCampaign_InvalidBody(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	body := strings.NewReader(`not json`)
 	req := httptest.NewRequest("POST", "/api/v1/campaigns/11111111-1111-1111-1111-111111111111/recordings", body)
 	req.Header.Set("Content-Type", "application/json")
@@ -1994,7 +2074,7 @@ func TestAddRecordingsToCampaign_InvalidBody(t *testing.T) {
 // --- Negative validation tests ---
 
 func TestGetCampaign_InvalidUUID(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/campaigns/not-a-uuid", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -2008,7 +2088,7 @@ func TestGetCampaign_InvalidUUID(t *testing.T) {
 }
 
 func TestGetRecording_InvalidUUID(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/recordings/not-a-uuid", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -2018,7 +2098,7 @@ func TestGetRecording_InvalidUUID(t *testing.T) {
 }
 
 func TestGetFinding_InvalidUUID(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/findings/not-a-uuid", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -2028,7 +2108,7 @@ func TestGetFinding_InvalidUUID(t *testing.T) {
 }
 
 func TestGetFindingArtifact_PathTraversal(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.ArtifactDir = "/tmp/safe-dir"
 		cfg.Artifacts = &mockArtifactStore{
 			getByFindingIDFn: func(ctx context.Context, findingID string) (*model.Artifact, error) {
@@ -2049,7 +2129,7 @@ func TestGetFindingArtifact_PathTraversal(t *testing.T) {
 }
 
 func TestListCampaigns_InvalidStatus(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/campaigns?status=BOGUS", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -2063,7 +2143,7 @@ func TestListCampaigns_InvalidStatus(t *testing.T) {
 }
 
 func TestListFindings_InvalidType(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/findings?type=BOGUS", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -2077,7 +2157,7 @@ func TestListFindings_InvalidType(t *testing.T) {
 }
 
 func TestListFindings_InvalidCampaignID(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("GET", "/api/v1/findings?campaign_id=not-uuid", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -2091,7 +2171,7 @@ func TestListFindings_InvalidCampaignID(t *testing.T) {
 }
 
 func TestDeleteRecordingsByPrefix_InvalidScheme(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("DELETE", "/api/v1/recordings/by-prefix?scheme=ftp&host=a.com&port=80", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -2105,7 +2185,7 @@ func TestDeleteRecordingsByPrefix_InvalidScheme(t *testing.T) {
 }
 
 func TestDeleteRecordingsByPrefix_InvalidPortRange(t *testing.T) {
-	srv := newTestServer()
+	srv := newTestServer(t)
 	req := httptest.NewRequest("DELETE", "/api/v1/recordings/by-prefix?scheme=http&host=a.com&port=99999", nil)
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -2119,7 +2199,7 @@ func TestDeleteRecordingsByPrefix_InvalidPortRange(t *testing.T) {
 }
 
 func TestCreateCampaign_NameTooLong(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			getByIDFn: func(ctx context.Context, id string, _ bool, _ int) (*model.RecordingSession, error) {
 				return &model.RecordingSession{ID: id}, nil
@@ -2127,8 +2207,9 @@ func TestCreateCampaign_NameTooLong(t *testing.T) {
 		}
 	})
 	longName := strings.Repeat("a", 300)
-	body := `{"name":"` + longName + `","recording_ids":["r1"],"config":{"target":{"base_url":"http://localhost"},"limits":{"workers":2,"rps":10,"req_timeout_ms":5000,"max_tests":100},"mutations":{"intensity":0.5}}}`
+	body := `{"name":"` + longName + `","recording_ids":["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],"config":{"target":{"base_url":"http://localhost"},"limits":{"workers":2,"rps":10,"req_timeout_ms":5000,"max_tests":100},"mutations":{"intensity":0.5}}}`
 	req := httptest.NewRequest("POST", "/api/v1/campaigns", strings.NewReader(body))
+	req.Header.Set("Idempotency-Key", t.Name())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
@@ -2142,7 +2223,7 @@ func TestCreateCampaign_NameTooLong(t *testing.T) {
 }
 
 func TestAddRecordingsToCampaign_InvalidScheme(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = campaignExistsStore()
 	})
 	body := strings.NewReader(`{"scheme":"ftp","host":"a.com","port":80}`)
@@ -2156,7 +2237,7 @@ func TestAddRecordingsToCampaign_InvalidScheme(t *testing.T) {
 }
 
 func TestAddRecordingsToCampaign_InvalidPort(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Campaigns = campaignExistsStore()
 	})
 	body := strings.NewReader(`{"scheme":"http","host":"a.com","port":99999}`)
@@ -2170,19 +2251,27 @@ func TestAddRecordingsToCampaign_InvalidPort(t *testing.T) {
 }
 
 func TestCreateCampaign_InvalidBaseURLScheme(t *testing.T) {
-	srv := newTestServer(func(cfg *ServerConfig) {
+	srv := newTestServer(t, func(cfg *testServerConfig) {
 		cfg.Recordings = &mockRecordingStore{
 			getByIDFn: func(ctx context.Context, id string, _ bool, _ int) (*model.RecordingSession, error) {
 				return &model.RecordingSession{ID: id}, nil
 			},
 		}
 	})
-	body := `{"name":"test","recording_ids":["r1"],"config":{"target":{"base_url":"ftp://evil.com"},"limits":{"workers":2,"rps":10,"req_timeout_ms":5000,"max_tests":100},"mutations":{"intensity":0.5}}}`
+	body := `{"name":"test","recording_ids":["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],"config":{"target":{"base_url":"ftp://evil.com"},"limits":{"workers":2,"rps":10,"req_timeout_ms":5000,"max_tests":100},"mutations":{"intensity":0.5}}}`
 	req := httptest.NewRequest("POST", "/api/v1/campaigns", strings.NewReader(body))
+	req.Header.Set("Idempotency-Key", t.Name())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.router.ServeHTTP(w, req)
 	if w.Code != 422 {
 		t.Errorf("status = %d, want 422", w.Code)
 	}
+}
+
+func (m *mockFindingStore) EnqueueReproduce(ctx context.Context, id string, runs int) (*model.ReproductionAttempt, error) {
+	if err := m.UpdateReproduceStatus(ctx, id, string(model.ReproduceEnqueued), runs); err != nil {
+		return nil, err
+	}
+	return &model.ReproductionAttempt{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", FindingID: id, Runs: runs, Status: model.ReproduceEnqueued}, nil
 }

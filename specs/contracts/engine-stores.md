@@ -1,182 +1,107 @@
 # Engine → Stores
 
-## Overview
+Consumer-owned ports live in `internal/engine`; `internal/db` implements them.
+CLI injects the same concrete stores into engine and application services.
+Workers, reproduction and grouping receive only the capabilities they use.
 
-The engine depends on three store interfaces for database operations during campaign execution. Each interface is defined in `internal/engine` and implemented by `internal/db`. The engine owns narrower interfaces than the API — it only needs the methods relevant to campaign orchestration and finding persistence.
+`db.FindingStore` keeps its row mapping in `findings.go`, read queries in
+`findings_read.go`, publication and direct updates in `findings_write.go`, and
+manual reproduction persistence in `findings_reproduction.go`. These files share
+the same store and transaction boundaries.
 
-## Interfaces
+## Campaign persistence
 
-All defined in `internal/engine/engine.go`:
+`CampaignStore` composes `RunStore`, optimistic `UpdateStatus`, execution/traffic
+snapshots, additive test statistics and lifecycle recovery reads. `RunStore`
+freezes run identity/configuration and prepares/finalizes the accepted execution.
+Failed persistence must not be reported as a successful terminal run.
 
-```go
-// CampaignStore — campaign lifecycle operations
-type CampaignStore interface {
-    UpdateStatus(ctx context.Context, id string,
-        oldStatus, newStatus model.CampaignStatus) (bool, error)
-    IncrementStats(ctx context.Context, id string,
-        testsDelta, findingsDelta int) error
-}
+`CaseStatisticsWriter.IncrementTests` accounts for completed tests. Finding
+counts belong to the publication transaction described below; workers must not
+add them again.
 
-// FindingStore — finding CRUD and reproduce jobs
-type FindingStore interface {
-    ExistsBySignature(ctx context.Context, campaignID, signature string) (bool, error)
-    Create(ctx context.Context, f model.Finding) error
-    UpdateStatus(ctx context.Context, id string, status model.FindingStatus) error
-    GetByID(ctx context.Context, id string) (*model.Finding, error)
-    ClaimNextReproduceJob(ctx context.Context) (string, int, bool, error)
-    SetReproduceStatus(ctx context.Context, id, status string) error
-    UpdateLLMAnalysis(ctx context.Context, id string, analysisJSON []byte) error
-}
+Campaign test totals accumulate across runs: `campaigns.tests_done` and the
+`run_tests_start` snapshot use BIGINT, with `int64` lifetime read models. Starting
+a run captures that total without resetting it; the history projection adds only
+each increment to the active run. Run counters retain their existing INTEGER
+storage. Statistics subtract the snapshot before converting the current-run
+delta to a floating-point rate. Public counter fields remain JSON numbers.
+Migration 047 preserves totals and quota accounting; its downgrade rejects
+out-of-range totals rather than truncating history.
 
-// GroupingStore — extends FindingStore with grouping operations for vulnerability grouping.
-// Used via type assertion; not required for all FindingStore implementations.
-type GroupingStore interface {
-    FindingStore
-    ListAll(ctx context.Context, campaignID, typeFilter, statusFilter string,
-        since *time.Time, limit, offset int) ([]model.Finding, error)
-    UpdateFindingGroup(ctx context.Context, id, groupID string) error
-}
+Retained inputs and exchange batches use COPY into transaction-local staging.
+Cancellation must roll back publication and quota accounting and release the
+connection. The pinned [driver patch](../../third_party/PQ-PATCH.md) discards an
+active COPY connection before rollback can compete with its response reader.
+Successful COPY and ordinary transaction handling keep their existing paths.
 
-// ArtifactStore — artifact persistence
-type ArtifactStore interface {
-    Create(ctx context.Context, a model.Artifact) error
-    GetByFindingID(ctx context.Context, findingID string) (*model.Artifact, error)
-}
-```
+## Finding publication
 
-## Comparison with API Interfaces
-
-| Operation | Engine Interface | API Interface |
-|-----------|-----------------|---------------|
-| Get campaign | — (not needed) | `GetByID` |
-| Create campaign | — | `Create` |
-| List campaigns | — | `List` |
-| Update status | `UpdateStatus` (optimistic lock) | — |
-| Increment stats | `IncrementStats` (atomic) | — |
-| Dedup findings | `ExistsBySignature` | — |
-| Create finding | `Create` | — |
-| Update finding status | `UpdateStatus` | — |
-| List findings | `ListAll` (GroupingStore) | `ListAll` |
-| Get finding | `GetByID` | `GetByID` |
-| Reproduce jobs | `ClaimNextReproduceJob`, `SetReproduceStatus` | `UpdateReproduceStatus` |
-| Count by type | — | `CountByType` |
-| Group findings | `UpdateFindingGroup` (GroupingStore) | `UpdateFindingGroup` |
-| LLM analysis | `UpdateLLMAnalysis` | `UpdateLLMAnalysis` |
-
-The engine has a narrower interface focused on write-heavy campaign execution, but the `GroupingStore` extension adds `ListAll` for vulnerability grouping at campaign stop.
-
-## Implementations
-
-| Interface | Implementation | Package |
-|-----------|---------------|---------|
-| `engine.CampaignStore` | `db.CampaignStore` | `internal/db` |
-| `engine.FindingStore` | `db.FindingStore` | `internal/db` |
-| `engine.GroupingStore` | `db.FindingStore` | `internal/db` |
-| `engine.ArtifactStore` | `db.ArtifactStore` | `internal/db` |
-
-## Initialization
-
-In `cli/serve.go`, the same `db.*Store` instances are passed to both:
+`CaseFindingStore` combines the publication and finding-index ports:
 
 ```go
-campaignStore := db.NewCampaignStore(database.DB, logger)  // implements both api.CampaignStore and engine.CampaignStore
-findingStore  := db.NewFindingStore(database.DB, logger)    // implements both api.FindingStore and engine.FindingStore
-artifactStore := db.NewArtifactStore(database.DB, logger)   // implements both api.ArtifactStore and engine.ArtifactStore
-
-eng := engine.NewEngine(campaignStore, findingStore, artifactStore, ...)
+GetByID(context.Context, string) (*model.Finding, error)
+CreateWithArtifact(context.Context, model.Finding, model.Artifact) error
+ExistsBySignature(context.Context, string, string) (bool, error)
+ObserveRunFinding(context.Context, string, string, string) error
 ```
 
-## Data Flow
+`CreateWithArtifact` commits a new finding, its PENDING artifact receipt and the
+campaign finding increment in one transaction. The active `CampaignRun` counter
+is projected in that same transaction. Batched publication has the same contract,
+counts only newly inserted identities and isolates duplicate signatures.
+Bare `db.FindingStore.Create` supports finding-only callers and fixtures and does not
+perform this publication accounting.
 
-```
-Worker (fuzz loop):
-    │
-    ├── findings.ExistsBySignature(ctx, campaignID, signature)
-    │   └── SQL: SELECT EXISTS(SELECT 1 FROM findings WHERE campaign_id=$1 AND signature=$2)
-    │   └── Returns bool (true = skip, already exists)
-    │
-    ├── findings.Create(ctx, finding)
-    │   └── SQL: INSERT INTO findings (id, campaign_id, type, signature, ...)
-    │   └── Returns error
-    │
-    ├── artifacts.Create(ctx, artifact)
-    │   └── SQL: INSERT INTO artifacts (id, finding_id, file_path, size_bytes)
-    │   └── Returns error
-    │
-    ├── campaigns.IncrementStats(ctx, campaignID, 1, findingsDelta)
-    │   └── SQL: UPDATE campaigns SET tests_done = tests_done + $1, findings_total = findings_total + $2
-    │   └── Returns error
-    │
-    └── findings.UpdateStatus(ctx, findingID, model.FindingConfirmed)
-        └── SQL: UPDATE findings SET status=$1 WHERE id=$2
-        └── Returns error
+Signature locking and a second existence check protect concurrent publication.
+`ErrDuplicateFinding` acknowledges an existing signature, not another counter
+increment. A failure before COMMIT carries `ErrFindingRejected`; a failed COMMIT
+acknowledgement remains uncertain. Reconcile the frozen finding identity before
+publishing its retained evidence. Never rerun target traffic to recover a local
+persistence acknowledgement.
 
-ReproduceWorker:
-    │
-    ├── findings.ClaimNextReproduceJob(ctx)
-    │   └── Atomic: SELECT id, reproduce_runs FROM findings
-    │               WHERE reproduce_status='ENQUEUED' ORDER BY reproduce_enqueued_at
-    │               FOR UPDATE SKIP LOCKED LIMIT 1
-    │               UPDATE reproduce_status='RUNNING'
-    │   └── Returns (findingID, runs, hasJob, error)
-    │
-    └── findings.SetReproduceStatus(ctx, id, status)
-        └── SQL: UPDATE findings SET reproduce_status=$1
+Artifact file publication then records READY/FAILED through
+`artifactMetadataWriter.SetPublication`. File publication and its terminal receipt
+retain separate ownership and retry rules.
 
-Campaign stop (grouping):
-    │
-    ├── findings.ListAll(ctx, campaignID, "", "CONFIRMED", nil, 10000, 0)
-    │   └── SQL: SELECT * FROM findings WHERE campaign_id=$1 AND status=$2
-    │   └── Returns []Finding (all confirmed findings)
-    │
-    └── findings.UpdateFindingGroup(ctx, findingID, groupID)
-        └── SQL: UPDATE findings SET group_id=$1 WHERE id=$2
-        └── Returns error
+## Reproduction
 
-Periodic grouping (15s loop):
-    │
-    ├── findings.ListAll(ctx, "", "", "CONFIRMED", nil, 10000, 0)
-    │   └── SQL: SELECT * FROM findings WHERE status='CONFIRMED'
-    │   └── Returns []Finding (filtered for group_id IS NULL)
-    │
-    └── findings.UpdateFindingGroup(ctx, findingID, groupID)
-        └── SQL: UPDATE findings SET group_id=$1 WHERE id=$2
-        └── Returns error
+`ReproductionStore` exposes `GetByID`, `ClaimReproduction` and
+`CompleteReproduction`. Claim atomically owns an attempt; completion persists the
+frozen verdict for that attempt. A pending terminal receipt blocks a new claim by
+that worker. Reproduction neither publishes new findings nor groups them.
 
-Post-campaign LLM batch analysis:
-    │
-    ├── findings.ListAll(ctx, campaignID, "", "UNCONFIRMED", nil, 10000, 0)
-    │   └── SQL: SELECT * FROM findings WHERE campaign_id=$1 AND status='UNCONFIRMED'
-    │   └── Returns []Finding
-    │
-    ├── artifacts.GetByFindingID(ctx, findingID)
-    │   └── SQL: SELECT * FROM artifacts WHERE finding_id=$1
-    │   └── Returns *Artifact → file read from disk → ArtifactPayload
-    │
-    └── findings.UpdateLLMAnalysis(ctx, findingID, analysisJSON)
-        └── SQL: UPDATE findings SET llm_analysis=$1 WHERE id=$2
-        └── Returns error
+Autopilot uses a separate `autopilot/contract.AttemptStore` journal.
+Its reservations never set legacy `findings.reproduce_status=ENQUEUED` and
+cannot be claimed by this worker. Manual enqueue serializes with task journal
+admission and rejects `reserved`/`running`/`unknown` owned slots. The journal
+does not execute task HTTP. CLI supplies the guarded task executor separately
+through `AttemptHost`; see the [replay contract](engine-replayer.md).
+
+`ArtifactStore` supplies the verified evidence metadata for replay in addition to
+its artifact publication capability. Reading evidence does not imply changing the
+original finding's triage state.
+
+## Grouping
+
+`PendingGroupingStore` exposes only:
+
+```go
+ListUngroupedConfirmed(context.Context, string, int) ([]model.Finding, error)
+UpdateFindingGroups(context.Context, map[string]string) error
 ```
 
-## Invariants
+Final grouping and the periodic CLI loop both use `GroupPendingFindings`, which
+reads at most 500 pending rows and writes assignments in one bounded batch.
+Final grouping continues while a full batch was returned and its context remains
+active. Periodic grouping processes one batch per tick. No fallback loads the
+first 10,000 confirmed findings or silently skips a production store capability.
 
-- `UpdateStatus` uses optimistic locking (`WHERE status = $oldStatus`). If the campaign status was changed by another process, `ok = false` is returned and no update occurs.
-- `ExistsBySignature` is called before `Create`. The engine relies on this for dedup, not on DB unique constraints (though the DB likely also has a unique index on signature).
-- `ClaimNextReproduceJob` is atomic with `FOR UPDATE SKIP LOCKED`. Multiple reproduce workers (if ever added) cannot claim the same job.
-- `IncrementStats` is a single atomic UPDATE. No read-modify-write race.
-- `GroupingStore` is consumed via type assertion (`e.findings.(GroupingStore)`). If the store does not implement it, grouping is silently skipped. Mock stores in tests typically do not implement `GroupingStore`.
+The engine's orchestration-level `FindingStore` composes `CaseFindingStore`,
+`PendingGroupingStore` and `ReproductionStore`; it is not passed whole to workers.
 
-## Breaking Change Checklist
+## Related contracts
 
-- [ ] Does the new interface method exist on `db.CampaignStore`?
-- [ ] Does the new interface method exist on `db.FindingStore`?
-- [ ] Does the new interface method exist on `db.ArtifactStore`?
-- [ ] Are optimistic locking semantics preserved for status transitions?
-- [ ] Is `ClaimNextReproduceJob` still atomic with `SKIP LOCKED`?
-- [ ] Are all write operations safe for concurrent workers? (they should be — PostgreSQL handles row-level locking)
-
-## Related
-
-- [`api-db.md`](api-db.md) — API → DB boundary (overlapping but distinct interfaces)
-- [`api-engine.md`](api-engine.md) — API → Engine boundary
-- [`domains/fuzzing-engine/engine.md`](../domains/fuzzing-engine/engine.md) — engine implementation
+- [`api-engine.md`](api-engine.md): command acceptance and observations.
+- [`engine-replayer.md`](engine-replayer.md): replay and traffic controls.
+- [`../domains/fuzzing-engine/engine.md`](../domains/fuzzing-engine/engine.md): execution stages.

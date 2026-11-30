@@ -1,0 +1,353 @@
+--- a/internal/json/json.go
++++ b/internal/json/json.go
+@@ -1,4 +1,5 @@
+ // Copyright 2025 The Go MCP SDK Authors. All rights reserved.
++// FFUUZZ local modification: opt-in exact numeric decoding; see ../../../SDK-PATCH.md.
+ // Use of this source code is governed by the license
+ // that can be found in the LICENSE file.
+ 
+@@ -44,6 +45,16 @@
+ 	return NewDecoder(bytes.NewReader(data)).Decode(v)
+ }
+ 
++// Preserve only protocol identifiers; ordinary MCP parameters keep their JSON types.
++func UnmarshalUseNumber(data []byte, v any) error {
++	if err := checkMaxDepth(data, defaultMaxDepth); err != nil {
++		return err
++	}
++	dec := NewDecoder(bytes.NewReader(data))
++	dec.dec.UseNumber()
++	return dec.Decode(v)
++}
++
+ // checkMaxDepth scans data once and reports [errMaxDepthExceeded] if the
+ // nesting of JSON objects and arrays exceeds maxDepth. It is a lightweight pass which
+ // tracks '{' and '[' against '}' and ']' while skipping over the contents of strings.
+--- a/internal/jsonrpc2/conn.go
++++ b/internal/jsonrpc2/conn.go
+@@ -1,4 +1,5 @@
+ // Copyright 2018 The Go MCP SDK Authors. All rights reserved.
++// FFUUZZ local modification: omit client method names from diagnostics; see ../../../SDK-PATCH.md.
+ // Use of this source code is governed by an MIT-style
+ // license that can be found in the LICENSE file.
+ 
+@@ -693,7 +694,7 @@
+ // processResult processes the result of a request and, if appropriate, sends a response.
+ func (c *Connection) processResult(from any, req *incomingRequest, result any, err error) error {
+ 	if nomethodnotfoundcodeinerror != "1" && (errors.Is(err, ErrNotHandled) || errors.Is(err, ErrMethodNotFound)) {
+-		err = fmt.Errorf("%w: %q", ErrMethodNotFound, req.Method)
++		err = ErrMethodNotFound
+ 	}
+ 
+ 	if result != nil && err != nil {
+@@ -726,7 +727,7 @@
+ 		if result != nil {
+ 			err = c.internalErrorf("%#v returned a non-nil result for a %q Request without an ID", from, req.Method)
+ 		} else if err != nil {
+-			err = fmt.Errorf("%w: %q notification failed: %v", ErrInternal, req.Method, err)
++			err = fmt.Errorf("%w: notification failed: %v", ErrInternal, err)
+ 		}
+ 	}
+ 	if err != nil {
+--- a/internal/jsonrpc2/messages.go
++++ b/internal/jsonrpc2/messages.go
+@@ -1,4 +1,5 @@
+ // Copyright 2018 The Go MCP SDK Authors. All rights reserved.
++// FFUUZZ local modification: exact numeric IDs and safe diagnostics; see ../../../SDK-PATCH.md.
+ // Use of this source code is governed by an MIT-style
+ // license that can be found in the LICENSE file.
+ 
+@@ -9,6 +10,9 @@
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"math"
++	"strconv"
++	"strings"
+ 
+ 	internaljson "github.com/modelcontextprotocol/go-sdk/internal/json"
+ )
+@@ -20,7 +24,9 @@
+ }
+ 
+ // MakeID coerces the given Go value to an ID. The value should be the
+-// default JSON marshaling of a Request identifier: nil, float64, or string.
++// default JSON marshaling of a Request identifier: nil, float64, json.Number, or string.
++// Numeric values must be finite integers within int64 range. Wire IDs are
++// decoded as json.Number so their value is not rounded through float64.
+ //
+ // Returns an error if the value type was not a valid Request ID type.
+ //
+@@ -32,11 +38,56 @@
+ 	case nil:
+ 		return ID{}, nil
+ 	case float64:
++		// A float supplied by a caller may already be rounded; never truncate or overflow it.
++		if v != math.Trunc(v) || v < -0x1p63 || v >= 0x1p63 {
++			return ID{}, fmt.Errorf("%w: invalid numeric ID", ErrParse)
++		}
+ 		return Int64ID(int64(v)), nil
++	case json.Number:
++		id, ok := numberID(v)
++		if !ok {
++			return ID{}, fmt.Errorf("%w: invalid numeric ID", ErrParse)
++		}
++		return Int64ID(id), nil
+ 	case string:
+ 		return StringID(v), nil
+ 	}
+ 	return ID{}, fmt.Errorf("%w: invalid ID type %T", ErrParse, v)
++}
++
++// Normalize integer-valued decimal/exponent forms without a floating-point conversion.
++// The range check permits at most 19 output digits, including for enormous exponents.
++func numberID(number json.Number) (int64, bool) {
++	if !json.Valid([]byte(number)) {
++		return 0, false
++	}
++	if id, err := number.Int64(); err == nil {
++		return id, true
++	}
++	text := strings.TrimPrefix(string(number), "-")
++	mantissa, exponent, hasExponent := strings.Cut(strings.ToLower(text), "e")
++	whole, fraction, _ := strings.Cut(mantissa, ".")
++	digits := strings.TrimLeft(whole+fraction, "0")
++	if digits == "" {
++		return 0, true
++	}
++	significant := strings.TrimRight(digits, "0")
++	scale := int64(len(digits)-len(significant)) - int64(len(fraction))
++	if hasExponent {
++		power, err := strconv.ParseInt(exponent, 10, 64)
++		if err != nil || power < -scale || power > 19-scale {
++			return 0, false
++		}
++		scale += power
++	}
++	if scale < 0 || scale > 19 || int64(len(significant)) > 19-scale {
++		return 0, false
++	}
++	if strings.HasPrefix(string(number), "-") {
++		significant = "-" + significant
++	}
++	id, err := strconv.ParseInt(significant+strings.Repeat("0", int(scale)), 10, 64)
++	return id, err == nil
+ }
+ 
+ // Message is the interface to all jsonrpc2 message types.
+@@ -185,11 +236,12 @@
+ 
+ func DecodeMessage(data []byte) (Message, error) {
+ 	msg := wireDecode{}
+-	if err := internaljson.Unmarshal(data, &msg); err != nil {
++	if err := internaljson.UnmarshalUseNumber(data, &msg); err != nil {
+ 		return nil, fmt.Errorf("unmarshaling jsonrpc message: %w", err)
+ 	}
++	// Malformed envelope values must not enter transport errors or logs.
+ 	if msg.VersionTag != wireVersion {
+-		return nil, fmt.Errorf("invalid message version tag %q; expected %q", msg.VersionTag, wireVersion)
++		return nil, fmt.Errorf("invalid message version tag; expected %q", wireVersion)
+ 	}
+ 	id, err := MakeID(msg.ID)
+ 	if err != nil {
+--- a/jsonrpc/jsonrpc.go
++++ b/jsonrpc/jsonrpc.go
+@@ -1,4 +1,5 @@
+ // Copyright 2025 The Go MCP SDK Authors. All rights reserved.
++// FFUUZZ local modification: document exact numeric IDs; see ../../SDK-PATCH.md.
+ // Use of this source code is governed by an MIT-style
+ // license that can be found in the LICENSE file.
+ 
+@@ -22,7 +23,9 @@
+ )
+ 
+ // MakeID coerces the given Go value to an ID. The value should be the
+-// default JSON marshaling of a Request identifier: nil, float64, or string.
++// default JSON marshaling of a Request identifier: nil, float64, json.Number, or string.
++// Numeric values must be finite integers within int64 range. Wire IDs are
++// decoded as json.Number so their value is not rounded through float64.
+ //
+ // Returns an error if the value type was not a valid Request ID type.
+ func MakeID(v any) (ID, error) {
+--- a/mcp/server.go
++++ b/mcp/server.go
+@@ -1,4 +1,5 @@
+ // Copyright 2025 The Go MCP SDK Authors. All rights reserved.
++// FFUUZZ local modification: safe initialization diagnostics; see ../../SDK-PATCH.md.
+ // Use of this source code is governed by an MIT-style
+ // license that can be found in the LICENSE file.
+ 
+@@ -1898,7 +1899,8 @@
+ 		var params *initializeParamsV2
+ 		if m != nil {
+ 			if err := internaljson.Unmarshal(m, &params); err != nil {
+-				return nil, fmt.Errorf("unmarshaling %q into a %T: %w", m, params, err)
++				// This initialization decoder runs before receiving middleware.
++				return nil, errors.New("invalid initialize params")
+ 			}
+ 		}
+ 		if params == nil {
+@@ -1955,9 +1957,10 @@
+ 
+ 	if validatedMeta.usesNewProtocol &&
+ 		!slices.Contains(ss.server.protocolVersions, validatedMeta.initializeParams.ProtocolVersion) {
++		// Keep negotiation data while withholding the untrusted requested value.
+ 		data, _ := json.Marshal(UnsupportedProtocolVersionData{
+ 			Supported: ss.server.protocolVersions,
+-			Requested: validatedMeta.initializeParams.ProtocolVersion,
++			Requested: "[redacted]",
+ 		})
+ 		return nil, &jsonrpc.Error{
+ 			Code:    CodeUnsupportedProtocolVersion,
+--- a/mcp/shared.go
++++ b/mcp/shared.go
+@@ -1,4 +1,5 @@
+ // Copyright 2025 The Go MCP SDK Authors. All rights reserved.
++// FFUUZZ local modification: bounded public diagnostics; see ../../SDK-PATCH.md.
+ // Use of this source code is governed by an MIT-style
+ // license that can be found in the LICENSE file.
+ 
+@@ -235,7 +236,7 @@
+ func checkRequest(req *jsonrpc.Request, infos map[string]methodInfo) (methodInfo, error) {
+ 	info, ok := infos[req.Method]
+ 	if !ok {
+-		return methodInfo{}, fmt.Errorf("%w: %q unsupported", jsonrpc2.ErrNotHandled, req.Method)
++		return methodInfo{}, fmt.Errorf("%w: unsupported method", jsonrpc2.ErrNotHandled)
+ 	}
+ 	if info.flags&notification != 0 && req.IsCall() {
+ 		return methodInfo{}, fmt.Errorf("%w: unexpected id for %q", jsonrpc2.ErrInvalidRequest, req.Method)
+@@ -341,12 +342,11 @@
+ 					// carry code 0 instead of -32602. Restore via
+ 					// MCPGODEBUG=nowrapinvalidparams=1.
+ 					if nowrapinvalidparams == "1" {
+-						return nil, fmt.Errorf("unmarshaling %q into a %T: %w", m, p, err)
++						return nil, errors.New("invalid params")
+ 					}
+ 					// Wrap jsonrpc2.ErrInvalidParams so toWireError surfaces
+-					// code -32602 ("invalid params") while preserving the
+-					// descriptive message.
+-					return nil, fmt.Errorf("%w: unmarshaling %q into a %T: %w", jsonrpc2.ErrInvalidParams, m, p, err)
++					// code -32602 without reflecting raw client input.
++					return nil, jsonrpc2.ErrInvalidParams
+ 				}
+ 			}
+ 			// We must check missingParamsOK here, in addition to checkRequest, to
+--- a/mcp/streamable.go
++++ b/mcp/streamable.go
+@@ -1,4 +1,5 @@
+ // Copyright 2025 The Go MCP SDK Authors. All rights reserved.
++// FFUUZZ local modification: safe protocol version diagnostics; see ../../SDK-PATCH.md.
+ // Use of this source code is governed by an MIT-style
+ // license that can be found in the LICENSE file.
+ 
+@@ -319,7 +320,8 @@
+ 	if !h.opts.DisableLocalhostProtection {
+ 		if localAddr, ok := req.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && localAddr != nil {
+ 			if util.IsLoopback(localAddr.String()) && !util.IsLoopback(req.Host) {
+-				http.Error(w, fmt.Sprintf("Forbidden: invalid Host header %q", req.Host), http.StatusForbidden)
++				// Access failures must not echo caller-controlled header values.
++				http.Error(w, "Forbidden: invalid Host header", http.StatusForbidden)
+ 				return
+ 			}
+ 		}
+@@ -1448,7 +1450,8 @@
+ 	}
+ 
+ 	if isBatch && protocolVersion >= protocolVersion20250618 {
+-		http.Error(w, fmt.Sprintf("JSON-RPC batching is not supported in %s and later (request version: %s)", protocolVersion20250618, protocolVersion), http.StatusBadRequest)
++		// Retain the supported cutoff without reflecting the requested version.
++		http.Error(w, fmt.Sprintf("JSON-RPC batching is not supported in %s and later", protocolVersion20250618), http.StatusBadRequest)
+ 		return
+ 	}
+ 
+@@ -1522,9 +1525,8 @@
+ 				// DiscoverResult response.
+ 				if !c.stateless && jreq.Method != methodDiscover {
+ 					if plaintextstatefulrejection == "1" {
+-						http.Error(w, fmt.Sprintf(
+-							"Bad Request: protocol version %q is only supported on stateless HTTP servers (set StreamableHTTPOptions.Stateless = true)",
+-							protocolVersion),
++						http.Error(w,
++							"Bad Request: request protocol version is only supported on stateless HTTP servers (set StreamableHTTPOptions.Stateless = true)",
+ 							http.StatusBadRequest)
+ 						return
+ 					}
+@@ -1540,14 +1542,13 @@
+ 					})
+ 					data, _ := json.Marshal(UnsupportedProtocolVersionData{
+ 						Supported: legacyVersions,
+-						Requested: protocolVersion,
++						Requested: "[redacted]",
+ 					})
+-					c.logger.Warn(fmt.Sprintf(
+-						"rejecting request with protocol version %q: this server is stateful; set StreamableHTTPOptions.Stateless = true to accept it",
+-						protocolVersion))
++					// Negotiation needs supported versions, never arbitrary client text.
++					c.logger.Warn("rejecting request protocol version: this server is stateful; set StreamableHTTPOptions.Stateless = true to accept it")
+ 					writeJSONRPCError(w, http.StatusBadRequest, jreq.ID, &jsonrpc.Error{
+ 						Code:    CodeUnsupportedProtocolVersion,
+-						Message: fmt.Sprintf("protocol version %q is not supported by this server", protocolVersion),
++						Message: "request protocol version is not supported by this server",
+ 						Data:    data,
+ 					})
+ 					return
+@@ -1571,12 +1572,12 @@
+ 					return
+ 				}
+ 				if headerVersion != metaVersion {
++					// Preserve the mismatch code without returning either client value.
+ 					writeJSONRPCError(w, http.StatusBadRequest, jreq.ID, &jsonrpc.Error{
+ 						Code: CodeHeaderMismatch,
+ 						Message: fmt.Sprintf(
+-							"%s header %q does not match request %s %q",
+-							protocolVersionHeader, headerVersion,
+-							MetaKeyProtocolVersion, metaVersion),
++							"%s header does not match request %s",
++							protocolVersionHeader, MetaKeyProtocolVersion),
+ 					})
+ 					return
+ 				}
+--- a/mcp/streamable_headers.go
++++ b/mcp/streamable_headers.go
+@@ -1,4 +1,5 @@
+ // Copyright 2025 The Go MCP SDK Authors. All rights reserved.
++// FFUUZZ local modification: safe header mismatch diagnostics; see ../../SDK-PATCH.md.
+ // Use of this source code is governed by the license
+ // that can be found in the LICENSE file.
+ 
+@@ -369,7 +370,8 @@
+ 			return errors.New("missing required Mcp-Method header")
+ 		}
+ 		if methodInHeader != msg.Method {
+-			return fmt.Errorf("header mismatch: Mcp-Method header value '%s' does not match body value '%s'", methodInHeader, msg.Method)
++			// Header and body values are untrusted diagnostic content.
++			return errors.New("header mismatch: Mcp-Method does not match request method")
+ 		}
+ 
+ 		var nameInBody string
+@@ -384,7 +386,7 @@
+ 				return fmt.Errorf("failed to extract name from parameters for method %q", msg.Method)
+ 			}
+ 			if nameInHeader != nameInBody {
+-				return fmt.Errorf("header mismatch: Mcp-Name header value '%s' does not match body value '%s'", nameInHeader, nameInBody)
++				return errors.New("header mismatch: Mcp-Name does not match request name")
+ 			}
+ 		}
+ 
+--- a/mcp/transport.go
++++ b/mcp/transport.go
+@@ -1,4 +1,5 @@
+ // Copyright 2025 The Go MCP SDK Authors. All rights reserved.
++// FFUUZZ local modification: exact cancellation request IDs; see ../../SDK-PATCH.md.
+ // Use of this source code is governed by an MIT-style
+ // license that can be found in the LICENSE file.
+ 
+@@ -259,7 +260,7 @@
+ func (c *canceller) Preempt(ctx context.Context, req *jsonrpc.Request) (result any, err error) {
+ 	if req.Method == notificationCancelled {
+ 		var params CancelledParams
+-		if err := internaljson.Unmarshal(req.Params, &params); err != nil {
++		if err := internaljson.UnmarshalUseNumber(req.Params, &params); err != nil {
+ 			return nil, err
+ 		}
+ 		id, err := jsonrpc2.MakeID(params.RequestID)

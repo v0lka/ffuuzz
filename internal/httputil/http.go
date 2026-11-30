@@ -4,12 +4,27 @@ package httputil
 import (
 	"bytes"
 	"io"
+	"mime"
 	"net/http"
+	"strings"
+
+	"golang.org/x/net/http/httpguts"
 )
+
+// ValidMediaType bounds imported MIME metadata before it becomes an HTTP header.
+func ValidMediaType(value string) bool {
+	if len(value) == 0 || len(value) > 4096 || !httpguts.ValidHeaderFieldValue(value) {
+		return false
+	}
+	_, _, err := mime.ParseMediaType(value)
+	return err == nil
+}
 
 var hopByHopHeaders = []string{
 	"Connection",
 	"Proxy-Connection",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
 	"Keep-Alive",
 	"TE",
 	"Trailer",
@@ -19,6 +34,14 @@ var hopByHopHeaders = []string{
 
 // RemoveHopByHop strips hop-by-hop headers from the given header map.
 func RemoveHopByHop(h http.Header) {
+	// Connection can nominate additional fields that belong only to this hop.
+	for _, value := range h.Values("Connection") {
+		for _, field := range strings.Split(value, ",") {
+			if field = strings.TrimSpace(field); field != "" {
+				h.Del(field)
+			}
+		}
+	}
 	for _, k := range hopByHopHeaders {
 		h.Del(k)
 	}
@@ -57,7 +80,7 @@ func (b *LimitedBuffer) Write(p []byte) (int, error) {
 			_, _ = b.buf.Write(p[:remaining])
 			b.truncated = true
 		}
-	} else {
+	} else if len(p) > 0 {
 		b.truncated = true
 	}
 	return len(p), nil

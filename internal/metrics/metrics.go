@@ -7,15 +7,15 @@ import "github.com/prometheus/client_golang/prometheus"
 var (
 	reg = prometheus.NewRegistry()
 
-	TestsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	TestsTotal = newBoundedCounterVec(prometheus.CounterOpts{
 		Name: "ffuuzz_tests_total",
 		Help: "Total number of fuzz tests executed, labelled by HTTP method and normalised endpoint.",
-	}, []string{"method", "endpoint"})
+	}, []string{"method", "endpoint"}, maxEndpointSeries)
 
-	FindingsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	FindingsTotal = newBoundedCounterVec(prometheus.CounterOpts{
 		Name: "ffuuzz_findings_total",
 		Help: "Total number of findings by type, HTTP method, and normalised endpoint.",
-	}, []string{"type", "method", "endpoint"})
+	}, []string{"type", "method", "endpoint"}, maxEndpointSeries)
 
 	RequestDuration = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:    "ffuuzz_request_duration_seconds",
@@ -23,10 +23,13 @@ var (
 		Buckets: prometheus.DefBuckets,
 	})
 
-	CorpusSize = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "ffuuzz_corpus_size",
-		Help: "Current number of recording sessions in the corpus.",
-	})
+	// Recorder labels come only from fixed backend and result categories.
+	CaptureAttempts = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "ffuuzz_capture_attempts_total", Help: "Live recording attempts by storage backend.",
+	}, []string{"backend"})
+	CaptureResults = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "ffuuzz_capture_results_total", Help: "Acknowledged recording outcomes; failures may include uncertain commits.",
+	}, []string{"backend", "result"})
 
 	CertCacheHits = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "ffuuzz_cert_cache_hits_total",
@@ -69,7 +72,8 @@ func init() {
 		TestsTotal,
 		FindingsTotal,
 		RequestDuration,
-		CorpusSize,
+		CaptureAttempts,
+		CaptureResults,
 		CertCacheHits,
 		CertCacheMisses,
 		CertCacheEvictions,

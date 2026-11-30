@@ -2,100 +2,104 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"sort"
+	"sync"
 	"testing"
 	"time"
 )
 
-func TestNewLimiter_Positive(t *testing.T) {
-	l := NewLimiter(100)
-	defer l.Close()
-	if l.tokens == nil {
-		t.Error("expected non-nil tokens channel")
-	}
-}
-
-func TestNewLimiter_Zero(t *testing.T) {
-	l := NewLimiter(0)
-	defer l.Close()
-	if l.tokens != nil {
-		t.Error("expected nil tokens for rps=0")
-	}
-}
-
-func TestNewLimiter_Negative(t *testing.T) {
-	l := NewLimiter(-5)
-	defer l.Close()
-	if l.tokens != nil {
-		t.Error("expected nil tokens for negative rps")
-	}
-}
-
-func TestLimiter_AcquireNoLimit(t *testing.T) {
-	l := NewLimiter(0)
-	defer l.Close()
-	for i := 0; i < 100; i++ {
-		if err := l.Acquire(context.Background()); err != nil {
-			t.Fatalf("Acquire: %v", err)
+func TestLimiter_UnlimitedAndCancelled(t *testing.T) {
+	for _, rps := range []int{0, -5} {
+		l := NewLimiter(rps)
+		for i := 0; i < 100; i++ {
+			if err := l.Acquire(context.Background()); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-}
-
-func TestLimiter_AcquireWithLimit(t *testing.T) {
-	l := NewLimiter(1000)
-	defer l.Close()
-	// Should be able to acquire up to rps tokens immediately (pre-filled)
-	for i := 0; i < 100; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		err := l.Acquire(ctx)
+		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if err != nil {
-			t.Fatalf("Acquire %d: %v", i, err)
+		if err := l.Acquire(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled acquire: %v", err)
 		}
+		l.Close()
+		l.Close()
 	}
 }
 
-func TestLimiter_AcquireCancelled(t *testing.T) {
+func TestLimiter_SpacesConcurrentWorkersWithoutInitialBurst(t *testing.T) {
+	l := NewLimiter(40)
+	defer l.Close()
+	var mu sync.Mutex
+	var times []time.Time
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := l.Acquire(context.Background()); err != nil {
+				t.Error(err)
+				return
+			}
+			mu.Lock()
+			times = append(times, time.Now())
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if len(times) != 6 {
+		t.Fatalf("permits: %d", len(times))
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
+	if elapsed := times[5].Sub(times[0]); elapsed < 110*time.Millisecond {
+		t.Fatalf("initial burst: 6 permits in %v", elapsed)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if err := l.Acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	if err := l.Acquire(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("idle burst or wrong cancellation: %v", err)
+	}
+}
+
+func TestLimiter_CancellationDoesNotReserveFuturePermit(t *testing.T) {
+	l := NewLimiter(50)
+	defer l.Close()
+	if err := l.Acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	err := l.Acquire(ctx)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := l.Acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatal("cancelled request consumed a future permit")
+	}
+}
+
+func TestLimiter_CloseReleasesWaiters(t *testing.T) {
 	l := NewLimiter(1)
-	defer l.Close()
-	// Drain the single pre-filled token
-	_ = l.Acquire(context.Background())
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
-	// Next acquire should block and then fail when context expires
-	err := l.Acquire(ctx)
-	if err == nil {
-		t.Error("expected error from cancelled context")
+	if err := l.Acquire(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestLimiter_Close(t *testing.T) {
-	l := NewLimiter(100)
+	done := make(chan error, 1)
+	go func() { done <- l.Acquire(context.Background()) }()
 	l.Close()
-	// Close should be safe to call
-}
-
-func TestLimiter_CloseNoLimit(t *testing.T) {
-	l := NewLimiter(0)
-	l.Close()
-	// Should not panic
-}
-
-func TestLimiter_Refill(t *testing.T) {
-	l := NewLimiter(1000)
-	defer l.Close()
-	// Drain all pre-filled tokens
-	for i := 0; i < 1000; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-		_ = l.Acquire(ctx)
-		cancel()
-	}
-	// Wait for refill
-	time.Sleep(50 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	err := l.Acquire(ctx)
-	if err != nil {
-		t.Fatalf("Acquire after refill: %v", err)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close left a waiter blocked")
 	}
 }

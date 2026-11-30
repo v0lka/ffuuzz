@@ -36,11 +36,11 @@ type Origin struct {
 ```
 ┌──────────────────┐     ┌────────────────┐     ┌───────────────────┐
 │   MITM Proxy     │────►│   Recorder     │────►│  Endpoint Resolver │
-│  (:8080)         │     │  (DBRecorder)  │     │  (Trie + Merger)  │
+│ (127.0.0.1:8080) │     │  (DBRecorder)  │     │  (Trie + Merger)  │
 │                  │     │                │     │                   │
-│ HTTP:            │     │ 1. Parse URL   │     │ 1. ObservePath()  │
-│  read → forward  │     │ 2. Normalize   │     │ 2. Update trie    │
-│  → record        │     │    path        │     │ 3. Check cardinality│
+│ HTTP:            │     │ 1. Parse URL   │     │ 1. RecordPath()   │
+│  stream → record │     │ 2. Normalize   │     │ 2. Persist first  │
+│                  │     │    path        │     │ 3. Observe path   │
 │                  │     │ 3. Convert     │     │ 4. Collapse if    │
 │ HTTPS:           │     │    TxRecord    │     │    threshold met  │
 │  CONNECT → TLS   │     │    → Exchange  │     │ 5. DB merge via   │
@@ -49,7 +49,7 @@ type Origin struct {
 └──────────────────┘     └────────────────┘     └───────────────────┘
 ```
 
-The MITM proxy calls `Recorder.Record()` for every captured exchange. The `DBRecorder` normalises the path via `NormalizePath()` and observes it in the `Resolver`, which may trigger a statistical collapse if enough recordings share a parameterized path segment.
+The MITM proxy calls `Recorder.Record()` for each captured HTTP exchange. `DBRecorder` normalises the catalogue path and uses `Resolver.RecordPath` to coordinate the SQL write with any later statistical collapse.
 
 ## Components
 
@@ -59,16 +59,16 @@ The MITM proxy calls `Recorder.Record()` for every captured exchange. The `DBRec
 
 ## Invariants
 
-- Recording and endpoint normalization happen synchronously within the `Record()` call. The proxy waits for the recording to complete before handling the next request.
+- Each HTTP handler invokes recording synchronously after streaming its response. Other handlers can run concurrently.
 - The `Resolver` operates per-origin. A trie tracks paths for `https://api.example.com:443` independently from `https://api.example.com:8443`.
-- `NormalizePath()` is a heuristic-only operation. It never makes database queries. It uses regex patterns to replace UUIDs, numeric IDs, and timestamp segments with `{_}`.
-- Endpoint collapse triggers an asynchronous DB merge (via `Merger.MergeRecordings`). The merge is fire-and-forget: the recording has already succeeded regardless of merge outcome.
-- The resolver is rebuilt from DB on startup (`RebuildFromDB`). If rebuild fails, the proxy starts with an empty trie and rebuilds it as traffic arrives.
+- `NormalizePath()` uses local heuristics to replace recognized dynamic segments with `{_}`.
+- Live endpoint collapse queues a bounded asynchronous database merge after capture is acknowledged. The resolver owns retries.
+- Startup rebuild reads bounded catalogue pages. A partial rebuild retains the sample and skips startup merges.
 
 ## Configuration
 
 | Config field | Type | Default | Effect |
 |---|---|---|---|
-| `Config.ProxyAddress` | string | `:8080` | MITM proxy listen address |
+| `Config.ProxyAddress` | string | `127.0.0.1:8080` | MITM proxy listen address |
 | `Config.MaxBodyBytes` | int | 65536 | Maximum request/response body size to record |
-| `Config.TLSSkipVerify` | bool | true | Skip TLS verification for upstream connections |
+| `Config.TLSSkipVerify` | bool | false | Explicitly skip TLS verification for upstream connections |

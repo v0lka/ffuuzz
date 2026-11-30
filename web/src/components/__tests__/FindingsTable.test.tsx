@@ -1,13 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { render, screen } from "@/test/test-utils";
+import { render, screen, fireEvent } from "@/test/test-utils";
 import { FindingsTable } from "@/components/FindingsTable";
 import type { Finding } from "@/types/api";
 
 const ROUTE = { initialEntries: ["/ui"] };
 
-// ---------------------------------------------------------------------------
 // Helpers
-// ---------------------------------------------------------------------------
 
 function createTestFinding(overrides: Partial<Finding> = {}): Finding {
     return {
@@ -27,15 +25,19 @@ function createTestFinding(overrides: Partial<Finding> = {}): Finding {
     };
 }
 
-// ---------------------------------------------------------------------------
 // FindingsTable
-// ---------------------------------------------------------------------------
 
 describe("FindingsTable", () => {
-    // ── 1. Column headers ──────────────────────────────────────
+    it("labels legacy empty severity as unassigned in both presentations", () => {
+        render(<FindingsTable findings={[createTestFinding({ severity: "" })]} />, ROUTE);
+        expect(screen.getByText("Severity: Not assigned")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Full table" }));
+        expect(screen.getByText("Severity: Not assigned")).toBeInTheDocument();
+    });
 
-    it("renders column headers: Type, Status, Method, Endpoint, Mutation, Payload, When", () => {
+    it("retains every column in the optional full table", () => {
         render(<FindingsTable findings={[createTestFinding()]} />, ROUTE);
+        fireEvent.click(screen.getByRole("button", { name: "Full table" }));
 
         expect(screen.getByText("Type")).toBeInTheDocument();
         expect(screen.getByText("Status")).toBeInTheDocument();
@@ -46,7 +48,6 @@ describe("FindingsTable", () => {
         expect(screen.getByText("When")).toBeInTheDocument();
     });
 
-    // ── 2. Campaign column when showCampaign=true ──────────────
 
     it("renders Campaign column when showCampaign=true", () => {
         render(
@@ -61,7 +62,6 @@ describe("FindingsTable", () => {
         expect(screen.getByText("Campaign")).toBeInTheDocument();
     });
 
-    // ── 3. No Campaign column when showCampaign=false ──────────
 
     it("does NOT render Campaign column when showCampaign=false", () => {
         render(
@@ -75,7 +75,6 @@ describe("FindingsTable", () => {
         expect(screen.queryByText("Campaign")).not.toBeInTheDocument();
     });
 
-    // ── 4. Finding type badge with correct color ───────────────
 
     it("renders finding type badges with correct colors", () => {
         render(
@@ -90,7 +89,6 @@ describe("FindingsTable", () => {
         expect(badge.className).toContain("badge");
     });
 
-    // ── 5. Mutation type truncated ─────────────────────────────
 
     it("renders mutation type truncated (after last colon)", () => {
         render(
@@ -105,9 +103,8 @@ describe("FindingsTable", () => {
         expect(screen.getByText("string_mutation")).toBeInTheDocument();
     });
 
-    // ── 6. Endpoint with CSS ellipsis ─────────────────────────
 
-    it("renders endpoint with title tooltip and CSS ellipsis on inner div", () => {
+    it("renders endpoint as a primary link with a full tooltip", () => {
         render(
             <FindingsTable
                 findings={[createTestFinding({ endpoint: "/api/v1/users/long/path" })]}
@@ -115,19 +112,14 @@ describe("FindingsTable", () => {
             ROUTE,
         );
 
-        // The endpoint text is rendered inside a <div> with CSS ellipsis (auto table layout)
-        const el = screen.getByText("/api/v1/users/long/path");
-        expect(el).toBeInTheDocument();
-        // title and text-ellipsis are on the inner <div>, not the <td>
-        const div = el.closest("div");
-        expect(div).toHaveAttribute("title", "/api/v1/users/long/path");
-        expect(div!.className).toContain("text-ellipsis");
-        expect(div!.className).toContain("overflow-hidden");
+        const endpoint = screen.getByText("/api/v1/users/long/path");
+        expect(endpoint).toHaveAttribute("title", "/api/v1/users/long/path");
+        expect(screen.getByRole("link", { name: "GET /api/v1/users/long/path" })).toHaveAttribute("href", "/ui/findings/f-001");
+        expect(screen.getAllByRole("columnheader")).toHaveLength(3);
     });
 
-    // ── 7. Payload with CSS ellipsis ────────────
 
-    it("renders payload with title tooltip and CSS ellipsis on inner div", () => {
+    it("retains the full payload and tooltip in expandable details", () => {
         render(
             <FindingsTable
                 findings={[createTestFinding({ mutation_payload: '{"foo":"bar"}' })]}
@@ -137,11 +129,10 @@ describe("FindingsTable", () => {
 
         const el = screen.getByText('{"foo":"bar"}');
         expect(el).toBeInTheDocument();
-        // title and text-ellipsis are on the inner <div>, not the <td>
-        const div = el.closest("div");
-        expect(div).toHaveAttribute("title", '{"foo":"bar"}');
-        expect(div!.className).toContain("text-ellipsis");
-        expect(div!.className).toContain("overflow-hidden");
+        expect(el).toHaveAttribute("title", '{"foo":"bar"}');
+        expect(el.closest("details")).not.toHaveAttribute("open");
+        fireEvent.click(screen.getByText("Details", { selector: "summary" }));
+        expect(el).toBeVisible();
     });
 
     it("renders dash for missing mutation_payload", () => {
@@ -154,12 +145,9 @@ describe("FindingsTable", () => {
 
         const el = screen.getByText("-");
         expect(el).toBeInTheDocument();
-        // title on the inner <div>
-        const div = el.closest("div");
-        expect(div).toHaveAttribute("title", "-");
+        expect(el).toHaveAttribute("title", "-");
     });
 
-    // ── 8. LLM classification shown in Status column (uppercase, green) ──
 
     it("renders LLM classification in UPPERCASE with badge-success for vulnerabilities", () => {
         render(
@@ -211,12 +199,13 @@ describe("FindingsTable", () => {
         );
 
         expect(screen.getByText("NO VULNERABILITY")).toBeInTheDocument();
+        expect(screen.getByText("UNCONFIRMED")).toBeInTheDocument();
+        expect(screen.getByText("LLM assessment")).toBeInTheDocument();
         const badge = screen.getByTitle("LLM triage: NO VULNERABILITY");
         expect(badge).toBeInTheDocument();
         expect(badge.className).toContain("badge-ghost");
     });
 
-    // ── 8. FindingStatusBadge shown when no llm_analysis ──────
 
     it("renders FindingStatusBadge when no llm_analysis", () => {
         render(
@@ -230,7 +219,6 @@ describe("FindingsTable", () => {
         expect(screen.queryByText("LLM")).not.toBeInTheDocument();
     });
 
-    // ── 9. Campaign name from campaignNames Map ────────────────
 
     it("links campaign name when showCampaign=true with campaignNames Map", () => {
         render(
@@ -248,7 +236,6 @@ describe("FindingsTable", () => {
         expect(link).toHaveAttribute("href", "/ui/campaigns/camp-abc12345");
     });
 
-    // ── 10. Fallback to truncated campaign_id ──────────────────
 
     it("falls back to campaign_id truncated when no campaignNames provided", () => {
         render(

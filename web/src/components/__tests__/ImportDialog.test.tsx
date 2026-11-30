@@ -1,224 +1,145 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@/test/test-utils";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { render, screen, fireEvent, waitFor, act, within } from "@/test/test-utils";
 import { ImportDialog } from "@/components/ImportDialog";
-import type { RecordingSession } from "@/types/api";
+import { MAX_IMPORT_BYTES } from "@/utils/imports";
 
-const ROUTE = { initialEntries: ["/ui"] };
+const fetchMock = vi.fn();
+const result = { imported: 1, skipped: 0, failed: 0, total: 1, session_ids: ["new-recording"], skipped_session_ids: null, filtered: 2, source_entries: 3, source_version: "1.2" };
+const session = { schema_version: 1, id: "s-1", target: { scheme: "https", host: "example.com", port: 443, path: "/" }, created_at: "2026-10-16T00:00:00Z" };
 
-// ── Mock hooks ──────────────────────────────────────────────────
+function show(onClose = vi.fn()) {
+    render(<ImportDialog open onClose={onClose} />, { initialEntries: ["/ui"] });
+    return onClose;
+}
+async function choose(contents: string, name = "capture.json") {
+    const input = screen.getByLabelText("HAR, OpenAPI / Swagger, or FFUUZZ file");
+    fireEvent.change(input, { target: { files: [new File([contents], name)] } });
+    await waitFor(() => expect(screen.queryByText("Reading file…")).not.toBeInTheDocument());
+}
+function respond(data: unknown, status = 201) {
+    return { ok: status < 400, status, json: async () => data };
+}
 
-const mockImportMutate = vi.fn();
-const mockImportReset = vi.fn();
-
-// Default mutation state; individual tests override via vi.mocked(...).
-const defaultMutationState = {
-    mutate: mockImportMutate,
-    isPending: false,
-    isError: false,
-    isSuccess: false,
-    data: undefined as unknown,
-    error: null as Error | null,
-    reset: mockImportReset,
-};
-
-vi.mock("@/hooks/queries", async () => {
-    const actual = await vi.importActual<typeof import("@/hooks/queries")>(
-        "@/hooks/queries",
-    );
-    return {
-        ...actual,
-        useImportRecordings: vi.fn(),
-    };
+beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal("fetch", fetchMock);
 });
-
-// ── Helpers ────────────────────────────────────────────────────
-
-/**
- * Creates a minimal valid RecordingSession object for file upload tests.
- */
-function makeSession(overrides: Partial<RecordingSession> = {}): RecordingSession {
-    return {
-        schema_version: 1,
-        id: "s-001",
-        created_at: "2025-01-01T00:00:00Z",
-        target: { scheme: "https", host: "example.com", port: 443, path: "/" },
-        ...overrides,
-    };
-}
-
-/**
- * Returns a File object containing the given JSON-serializable data.
- */
-function makeJsonFile(data: unknown, name = "test.json"): File {
-    return new File([JSON.stringify(data)], name, {
-        type: "application/json",
-    });
-}
-
-/** Triggers a file selection on the hidden file input inside ImportDialog. */
-function selectFile(file: File) {
-    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
-    fireEvent.change(input, { target: { files: [file] } });
-}
-
-async function setupImportMock() {
-    const mod = await import("@/hooks/queries");
-    const useImportRecordings = vi.mocked(mod.useImportRecordings);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    useImportRecordings.mockReturnValue(defaultMutationState as any);
-    return { useImportRecordings };
-}
-
-// ── Tests ──────────────────────────────────────────────────────
+afterEach(() => { vi.unstubAllGlobals(); });
 
 describe("ImportDialog", () => {
-    beforeEach(async () => {
-        vi.clearAllMocks();
-        await setupImportMock();
+    it("mounts only when opened", () => {
+        const { container } = render(<ImportDialog open={false} onClose={vi.fn()} />, { initialEntries: ["/ui"] });
+        expect(container).toBeEmptyDOMElement();
     });
 
-    // ── 1. Returns null when closed ────────────────────────────
-
-    it("returns null when open=false", () => {
-        const { container } = render(
-            <ImportDialog open={false} onClose={vi.fn()} />,
-            ROUTE,
-        );
-        expect(container.innerHTML).toBe("");
+    it("keeps the complete HAR result visible and sends multipart options", async () => {
+        fetchMock.mockResolvedValueOnce(respond(result));
+        const onClose = show();
+        await choose(JSON.stringify({ log: { version: "1.2", entries: [{}, {}, {}] } }));
+        expect(screen.getByText(/Imported as independent examples/)).toBeInTheDocument();
+        fireEvent.change(screen.getByLabelText("Exclude patterns"), { target: { value: "*/health\n*/analytics/*" } });
+        fireEvent.click(screen.getByRole("button", { name: "Import" }));
+        await screen.findByText("Import complete");
+        const [url, options] = fetchMock.mock.calls[0]!;
+        expect(url).toBe("/api/v1/recordings/import/har");
+        expect(options.body).toBeInstanceOf(FormData);
+        expect(options.body.get("exclude_patterns")).toBe("*/health\n*/analytics/*");
+        expect(options.body.get("file").name).toBe("capture.json");
+        expect(options.headers?.["Content-Type"]).toBeUndefined();
+        expect(screen.getByText("Imported sessions")).toBeInTheDocument();
+        expect(screen.getByText("Filtered requests")).toBeInTheDocument();
+        expect(onClose).not.toHaveBeenCalled();
+        expect(screen.queryByRole("button", { name: "Import" })).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Done" }));
+        expect(onClose).toHaveBeenCalledOnce();
     });
 
-    // ── 2. Renders modal title ─────────────────────────────────
-
-    it("renders modal with title 'Import Recordings' when open=true", () => {
-        render(<ImportDialog open={true} onClose={vi.fn()} />, ROUTE);
-        expect(screen.getByText("Import Recordings")).toBeInTheDocument();
+    it.each(["openapi: '3.1.0'\ninfo: {}", '{"swagger":"2.0","info":{}}'])("uploads OpenAPI YAML and Swagger JSON with the override", async contents => {
+        fetchMock.mockResolvedValueOnce(respond({ ...result, source_version: "3.1.0" }));
+        show();
+        await choose(contents, "api.yaml");
+        expect(screen.getByText(/Imported as independent request examples/)).toBeInTheDocument();
+        fireEvent.change(screen.getByLabelText("Base URL override"), { target: { value: "https://target.example/v1" } });
+        fireEvent.click(screen.getByRole("button", { name: "Import" }));
+        await screen.findByText("Import complete");
+        const [url, options] = fetchMock.mock.calls[0]!;
+        expect(url).toBe("/api/v1/recordings/import/openapi");
+        expect(options.body.get("base_url")).toBe("https://target.example/v1");
     });
 
-    // ── 3. Import button disabled when no file loaded ──────────
-
-    it("shows 'Import' button disabled when no file loaded", () => {
-        render(<ImportDialog open={true} onClose={vi.fn()} />, ROUTE);
-        const importBtn = screen.getByText("Import");
-        expect(importBtn).toBeDisabled();
+    it.each([
+        { contents: '{"log":{"version":"1.2","entries":[{},{},{}]}}', version: "1.2" },
+        { contents: "openapi: '3.1.0'\ninfo: {}", version: "3.1.0" },
+    ])("shows partial failure details for $version and requires an explicit new import", async ({ contents, version }) => {
+        fetchMock.mockResolvedValueOnce(respond({ ...result, imported: 1, skipped: 2, failed: 3, total: 6, filtered: 4, source_entries: 10, source_version: version, errors: ["session at index 1: import failed"] }));
+        show();
+        await choose(contents);
+        fireEvent.click(screen.getByRole("button", { name: "Import" }));
+        await screen.findByText("Import finished with errors");
+        for (const [label, value] of [["Imported sessions", "1"], ["Skipped sessions", "2"], ["Failed sessions", "3"], ["Filtered requests", "4"]]) {
+            expect(within(screen.getByText(label!).parentElement!).getByText(value!)).toBeInTheDocument();
+        }
+        expect(screen.getByText(`Sessions processed: 6. Source / generated requests: 10. Source version: ${version}.`)).toBeInTheDocument();
+        expect(screen.getByText("session at index 1: import failed")).toBeInTheDocument();
+        expect(screen.getByText(/Skipped sessions were already present/)).toBeInTheDocument();
+        expect(fetchMock).toHaveBeenCalledOnce();
+        fireEvent.click(screen.getByRole("button", { name: "Import another file" }));
+        expect(screen.getByRole("button", { name: "Import" })).toBeDisabled();
+        expect(screen.queryByText("Import finished with errors")).not.toBeInTheDocument();
     });
 
-    // ── 4. Cancel calls onClose ────────────────────────────────
-
-    it("clicking Cancel calls onClose", () => {
-        const onClose = vi.fn();
-        render(<ImportDialog open={true} onClose={onClose} />, ROUTE);
-        const cancelBtn = screen.getByText("Cancel");
-        cancelBtn.click();
-        expect(onClose).toHaveBeenCalledTimes(1);
+    it("preserves the selected file and request ID after a server error", async () => {
+        fetchMock.mockResolvedValueOnce(respond({ error: "INVALID_OPENAPI", message: "could not generate OpenAPI seeds", request_id: "request-123" }, 400));
+        show();
+        await choose('{"openapi":"3.0.3"}');
+        fireEvent.click(screen.getByRole("button", { name: "Import" }));
+        await screen.findByText("could not generate OpenAPI seeds");
+        expect(screen.getByText("Request ID: request-123")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Import" })).toBeEnabled();
+        expect(screen.getByLabelText("Base URL override")).toBeInTheDocument();
     });
 
-    // ── 5. Modal backdrop calls onClose ────────────────────────
-
-    it("clicking modal backdrop calls onClose", () => {
-        const onClose = vi.fn();
-        render(<ImportDialog open={true} onClose={onClose} />, ROUTE);
-        const backdrop = document.querySelector(".modal-backdrop")!;
-        fireEvent.click(backdrop);
-        expect(onClose).toHaveBeenCalledTimes(1);
+    it("blocks closing, editing and duplicate submission during upload", async () => {
+        let complete!: (value: unknown) => void;
+        fetchMock.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+        const onClose = show();
+        await choose(JSON.stringify([session]));
+        const submit = screen.getByRole("button", { name: "Import" });
+        fireEvent.click(submit);
+        fireEvent.click(submit);
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+        expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+        expect(screen.getByLabelText("HAR, OpenAPI / Swagger, or FFUUZZ file")).toBeDisabled();
+        fireEvent(screen.getByRole("dialog"), new Event("cancel", { cancelable: true }));
+        expect(onClose).not.toHaveBeenCalled();
+        await act(async () => { complete(respond(result)); });
+        await screen.findByText("Import complete");
     });
 
-    // ── 6. Valid JSON with RecordingSession array ──────────────
-
-    it("shows session count and enables Import after valid file selection", async () => {
-        render(<ImportDialog open={true} onClose={vi.fn()} />, ROUTE);
-
-        const sessions: RecordingSession[] = [makeSession(), makeSession({ id: "s-002" })];
-        selectFile(makeJsonFile(sessions));
-
-        await waitFor(() => {
-            expect(
-                screen.getByText("2 session(s) ready to import"),
-            ).toBeInTheDocument();
-        });
-
-        const importBtn = screen.getByText("Import");
-        expect(importBtn).toBeEnabled();
+    it("rejects invalid files, excessive patterns and invalid base URLs before upload", async () => {
+        show();
+        const oversized = new File(["x"], "large.har");
+        Object.defineProperty(oversized, "size", { value: MAX_IMPORT_BYTES + 1 });
+        fireEvent.change(screen.getByLabelText("HAR, OpenAPI / Swagger, or FFUUZZ file"), { target: { files: [oversized] } });
+        expect(screen.getByText(/exceeds the 10 MiB/)).toBeInTheDocument();
+        await choose('{"log":{"entries":[]}}');
+        fireEvent.change(screen.getByLabelText("Exclude patterns"), { target: { value: Array(65).fill("*").join("\n") } });
+        expect(screen.getByRole("button", { name: "Import" })).toBeDisabled();
+        await choose('{"openapi":"3.0.3"}');
+        fireEvent.change(screen.getByLabelText("Base URL override"), { target: { value: "file:///private/data" } });
+        expect(screen.getByRole("button", { name: "Import" })).toBeDisabled();
+        expect(fetchMock).not.toHaveBeenCalled();
     });
 
-    // ── 7. Invalid JSON shows parse error ──────────────────────
-
-    it("shows parse error after selecting invalid JSON", async () => {
-        render(<ImportDialog open={true} onClose={vi.fn()} />, ROUTE);
-
-        const file = new File(["not valid json {{{"], "bad.json", {
-            type: "application/json",
-        });
-        selectFile(file);
-
-        await waitFor(() => {
-            expect(
-                screen.getByText("Failed to parse JSON file"),
-            ).toBeInTheDocument();
-        });
-    });
-
-    // ── 8. Invalid session objects ─────────────────────────────
-
-    it("shows 'Invalid recording session format' for malformed objects", async () => {
-        render(<ImportDialog open={true} onClose={vi.fn()} />, ROUTE);
-
-        // Objects missing required "id" and "target" fields
-        selectFile(makeJsonFile([{ foo: "bar" }]));
-
-        await waitFor(() => {
-            expect(
-                screen.getByText("Invalid recording session format"),
-            ).toBeInTheDocument();
-        });
-    });
-
-    // ── 9. Import calls mutate; onSuccess resets & closes ─────
-
-    it("clicking Import calls mutate and onSuccess resets and closes", async () => {
-        // Configure mutate to invoke the onSuccess callback synchronously
-        mockImportMutate.mockImplementationOnce(
-            (_sessions: unknown, options?: { onSuccess?: () => void }) => {
-                options?.onSuccess?.();
-            },
-        );
-
-        const onClose = vi.fn();
-        render(<ImportDialog open={true} onClose={onClose} />, ROUTE);
-
-        // Select a valid file
-        selectFile(makeJsonFile([makeSession()]));
-        await waitFor(() => {
-            expect(screen.getByText("1 session(s) ready to import")).toBeInTheDocument();
-        });
-
-        // Click Import
-        const importBtn = screen.getByText("Import");
-        importBtn.click();
-
-        // Verify mutate was called
-        expect(mockImportMutate).toHaveBeenCalledTimes(1);
-        // The sessions array should be passed as the first argument
-        const sessionsArg = mockImportMutate.mock.calls[0]?.[0];
-        expect(Array.isArray(sessionsArg)).toBe(true);
-        expect(sessionsArg).toHaveLength(1);
-
-        // onSuccess should have triggered onClose
-        expect(onClose).toHaveBeenCalledTimes(1);
-    });
-
-    // ── 10. Error message from mutation ────────────────────────
-
-    it("shows error message when importMutation.isError is true", async () => {
-        const { useImportRecordings } = await import("@/hooks/queries");
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        vi.mocked(useImportRecordings).mockReturnValue({
-            ...defaultMutationState,
-            isError: true,
-            error: new Error("test error"),
-        } as any);
-
-        render(<ImportDialog open={true} onClose={vi.fn()} />, ROUTE);
-
-        expect(screen.getByText("test error")).toBeInTheDocument();
+    it("uploads native sessions through the JSON route", async () => {
+        fetchMock.mockResolvedValueOnce(respond({ ...result, filtered: undefined }));
+        show();
+        await choose(JSON.stringify({ sessions: [session] }));
+        expect(screen.getByText(/JSON sessions without a kind keep the existing scenario behavior/)).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Import" }));
+        await screen.findByText("Import complete");
+        const [url, options] = fetchMock.mock.calls[0]!;
+        expect(url).toBe("/api/v1/recordings/import");
+        expect(JSON.parse(options.body)).toEqual({ sessions: [session] });
     });
 });

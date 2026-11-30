@@ -9,7 +9,7 @@ FFUUZZ needs to generate test cases that can discover security vulnerabilities i
 The tool's primary input is recorded HTTP traffic — valid, real-world API interactions captured through the MITM proxy. This provides a corpus of valid requests that can serve as mutation templates.
 
 ## Decision
-Use mutation-based fuzzing where recorded HTTP exchanges are mutated using multiple strategies organized in a pipeline. Each mutation class (URI, header, JSON body, params, sequence, primitive byte-level) is applied probabilistically based on configured intensity. The pipeline guarantees at least one mutation is always applied (primitive fallback).
+Use mutation-based fuzzing where seed HTTP exchanges are mutated using multiple strategies organized in a pipeline. Exchange mutation classes are selected probabilistically based on configured intensity and enabled operators. Session sequence mutations separately change the ordering of exchanges.
 
 **Mutation strategies** are organized into independent classes that can be enabled/disabled per campaign:
 - URI mutations: path segments, query params, encoding, reserved chars
@@ -21,6 +21,21 @@ Use mutation-based fuzzing where recorded HTTP exchanges are mutated using multi
 
 Each mutation uses a deterministic RNG seeded from the task's mutation seed for reproducibility.
 
+### Current implementation clarification
+
+The original primitive-fallback guarantee is superseded by the explicit
+[mutation outcome contract](../domains/fuzzing-engine/mutate.md#key-types-and-configuration).
+Only an `applied` result represents a change. `skipped`, `no_op` and
+`generation_error` retain the input with a reason; disabled operators,
+inapplicable inputs and size budgets must not be bypassed to force a mutation.
+
+The initial traffic-only scope has also expanded: OpenAPI import can generate
+seed recordings for unvisited endpoints, and opt-in schema-aware and grammar
+operators supplement the original classes. These capabilities do not imply
+unrestricted endpoint discovery or full knowledge of application semantics.
+See [recording import](../domains/recordings.md) and the
+[current mutation specification](../domains/fuzzing-engine/mutate.md).
+
 ## Consequences
 
 ### Positive
@@ -29,16 +44,20 @@ Each mutation uses a deterministic RNG seeded from the task's mutation seed for 
 - Deterministic RNG enables reproducibility — a finding can be reproduced with the same mutation seed
 - Pipeline architecture makes it easy to add new mutation strategies
 - Per-class enable/disable + intensity control gives users fine-grained configuration
-- At least one mutation is always applied (primitive fallback) — no "no-op" mutations
+- Explicit outcomes distinguish applied mutations from legitimate unchanged inputs
 
 ### Negative
-- Limited to mutations of existing traffic — cannot discover vulnerabilities on unvisited API endpoints
+- Coverage depends on the selected seed inputs; recorded traffic and generated OpenAPI seeds cover only their selected endpoints
 - Mutation quality depends on seed traffic diversity — limited traffic = limited fuzzing surface
 - Primitive byte-level mutations may produce invalid HTTP that the replayer rejects
 - Inherits any bias in the recorded traffic (e.g., over-represented endpoints get more testing)
-- No awareness of API semantics — cannot do targeted testing of specific parameter types
+- Schema-aware operators can target supplied parameter hints, but do not infer full application semantics
 
 ## Alternatives Considered
+
+These alternatives record the initial scope decision. The later opt-in grammar
+operators and OpenAPI seed import supplement mutation-based execution; they do
+not replace the pipeline with a general grammar-only or generation-only engine.
 
 - **Grammar-based fuzzing (e.g., from OpenAPI spec)**: Would provide better structural coverage but requires an API specification (not always available) and generates synthetic requests that may not match real usage patterns.
 - **Generation-based fuzzing**: Would work without recorded traffic but produces highly invalid requests and is difficult to tune for web APIs specifically.

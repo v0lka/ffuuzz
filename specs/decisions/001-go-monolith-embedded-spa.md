@@ -13,6 +13,9 @@ Build a single Go binary that embeds the React SPA frontend via Go's `embed` pac
 
 **Frontend embedding**: The `web/embed.go` file uses `//go:embed all:dist/*` to embed production build output. The `make build` target runs `npm ci && npm run build` then `go build`.
 
+Current UI state, navigation, draft and evidence-presentation guarantees are
+specified in [Frontend state and navigation](../architecture/frontend.md).
+
 ## Consequences
 
 ### Positive
@@ -24,7 +27,7 @@ Build a single Go binary that embeds the React SPA frontend via Go's `embed` pac
 
 ### Negative
 - Frontend build must complete before Go build (`make build` has a dependency)
-- The Go binary size increases by the frontend bundle (~500KB-1MB)
+- The Go binary includes the production frontend assets; their size grows with the UI
 - Cannot update the frontend independently of the backend
 - `embed.FS` paths must be accessed via `fs.Sub(web.DistFS, "dist")` to strip the `dist/` prefix
 - Interface definitions are duplicated between `api` and `engine` packages (each defines its own store interfaces). This is accepted as the Dependency Inversion Principle pattern — the consumer owns the contract.

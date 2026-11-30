@@ -7,9 +7,7 @@ import type { Exchange } from "@/types/api";
 // provide an initial route that starts with the basename.
 const ROUTE = { initialEntries: ["/ui"] };
 
-// ---------------------------------------------------------------------------
 // Helpers
-// ---------------------------------------------------------------------------
 
 function createExchange(overrides?: Partial<Exchange>): Exchange {
     return {
@@ -33,14 +31,35 @@ function createExchange(overrides?: Partial<Exchange>): Exchange {
     };
 }
 
-// ---------------------------------------------------------------------------
 // ExchangeViewer
-// ---------------------------------------------------------------------------
 
 describe("ExchangeViewer", () => {
-    // -----------------------------------------------------------------------
+    it("uses original page positions and expands repeated request IDs independently", () => {
+        const entries = [createExchange({ request_id: "same" }), createExchange({ request_id: "same" })];
+        render(<ExchangeViewer entries={entries} entryOffset={20} />, ROUTE);
+        expect(screen.getByText("#21")).toBeInTheDocument();
+        expect(screen.getByText("#22")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("checkbox", { name: "Expand exchange 22" }));
+        expect(screen.getByRole("checkbox", { name: "Expand exchange 21" })).not.toBeChecked();
+        expect(screen.getAllByText("Request Headers")).toHaveLength(1);
+    });
+
+    it("paginates large sessions and preserves expansion by request ID", () => {
+        const entries = Array.from({ length: 1200 }, (_, index) => createExchange({ request_id: `req-${index}` }));
+        const view = render(<ExchangeViewer entries={entries} />, ROUTE);
+        expect(screen.getAllByRole("checkbox")).toHaveLength(20);
+        fireEvent.click(screen.getByRole("checkbox", { name: "Expand exchange 1" }));
+        fireEvent.click(screen.getByRole("button", { name: /Next/ }));
+        expect(screen.getByText("#21")).toBeInTheDocument();
+        expect(screen.getByRole("checkbox", { name: "Expand exchange 21" })).not.toBeChecked();
+        fireEvent.click(screen.getByRole("button", { name: /Previous/ }));
+        expect(screen.getByRole("checkbox", { name: "Expand exchange 1" })).toBeChecked();
+        fireEvent.click(screen.getByRole("button", { name: /Next/ }));
+        view.rerender(<ExchangeViewer entries={entries.slice(0, 3)} />);
+        expect(screen.getAllByRole("checkbox")).toHaveLength(3);
+        expect(screen.getByRole("checkbox", { name: "Expand exchange 1" })).toBeChecked();
+    });
     // Empty / no entries
-    // -----------------------------------------------------------------------
 
     it("shows placeholder when entries is undefined", () => {
         render(<ExchangeViewer entries={undefined as unknown as Exchange[]} />, ROUTE);
@@ -52,9 +71,7 @@ describe("ExchangeViewer", () => {
         expect(screen.getByText("No entries available.")).toBeInTheDocument();
     });
 
-    // -----------------------------------------------------------------------
     // Single entry rendering
-    // -----------------------------------------------------------------------
 
     it("renders entry with request method, path, status, and duration", () => {
         const entry = createExchange({
@@ -96,9 +113,7 @@ describe("ExchangeViewer", () => {
         expect(screen.getByText("#2")).toBeInTheDocument();
     });
 
-    // -----------------------------------------------------------------------
     // Expand / collapse
-    // -----------------------------------------------------------------------
 
     it("clicking checkbox toggles expanded content", () => {
         const entry = createExchange();
@@ -131,11 +146,7 @@ describe("ExchangeViewer", () => {
         // Neither entry is expanded, so no expanded content
         expect(screen.queryByText("Request Headers")).not.toBeInTheDocument();
 
-        // The header names should be visible from the collapsed HeadersTable though...
-        // Actually, when collapsed, the collapse-content div is not rendered at all
-        // (due to the {expanded.has(idx) && (...)} conditional).
-        // So HeadersTable/BodyViewer are not in the DOM at all.
-        // Verify no "Header" or "Value" table headers appear (from HeadersTable).
+        // Collapsed entries do not mount their header tables.
         expect(screen.queryByRole("columnheader")).not.toBeInTheDocument();
     });
 
@@ -159,16 +170,11 @@ describe("ExchangeViewer", () => {
         // Now expand the first entry too
         fireEvent.click(checkboxes[0]!);
 
-        // Both are expanded — still works
-        // Actually Request Headers appears twice now. Let's verify that
-        // expanding one expands only that one by collapsing the second first.
-        // We'll just verify the second entry's content stays visible.
+        // Both expanded entries render their own header section.
         expect(screen.getAllByText("Request Headers")).toHaveLength(2);
     });
 
-    // -----------------------------------------------------------------------
     // Status badge color classes
-    // -----------------------------------------------------------------------
 
     it("status >= 400 gets badge-error class", () => {
         const entry = createExchange({

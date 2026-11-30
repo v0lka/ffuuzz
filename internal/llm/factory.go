@@ -2,16 +2,15 @@
 package llm
 
 import (
-	"errors"
-
+	"context"
 	"github.com/rs/zerolog"
+	"net/http"
 
 	"ffuuzz/internal/config"
 	"ffuuzz/internal/triage"
 )
 
-// llmResponseJSON is the shared JSON response format from all LLM providers
-// for vulnerability analysis.
+// llmResponseJSON is the bounded analysis contract for the local model.
 type llmResponseJSON struct {
 	Classification string  `json:"classification"`
 	Severity       string  `json:"severity"`
@@ -24,21 +23,27 @@ type llmResponseJSON struct {
 // NewProvider creates an LLM provider based on configuration.
 // Returns (nil, nil) when cfg.Enabled is false — meaning LLM is gracefully disabled.
 // Returns an error when cfg.Enabled is true but required fields are missing.
-func NewProvider(cfg config.LLMConfig, logger zerolog.Logger) (triage.LLMProvider, error) {
+func NewProvider(cfg config.LLMConfig, _ zerolog.Logger) (triage.LLMProvider, error) {
+	return newProvider(cfg, zerolog.Nop(), nil, nil, nil)
+}
+
+func newProvider(cfg config.LLMConfig, _ zerolog.Logger, prepare func(context.Context) error, wrap func(http.RoundTripper) http.RoundTripper, transport *http.Transport) (triage.LLMProvider, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
-
-	if cfg.APIKey == "" {
-		return nil, errors.New("llm enabled but API key is not configured")
+	if cfg.Mode == "managed" && prepare == nil {
+		return nil, ErrBackendUnavailable
 	}
 
-	switch cfg.Provider {
-	case "openai":
-		return newOpenAIProvider(cfg, logger), nil
-	case "anthropic":
-		return newAnthropicProvider(cfg, logger), nil
-	default:
-		return nil, errors.New("unknown llm provider: " + cfg.Provider + " (must be 'openai' or 'anthropic')")
+	var err error
+	cfg, err = cfg.Resolve()
+	if err != nil {
+		return nil, err
 	}
+
+	client, err := newPreparedSp4rkClient(cfg, prepare, wrap, transport)
+	if err != nil {
+		return nil, err
+	}
+	return &provider{chatClient: client, maxTokens: cfg.MaxTokens, timeout: cfg.Timeout}, nil
 }

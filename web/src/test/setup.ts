@@ -6,6 +6,21 @@ afterEach(() => {
     cleanup();
 });
 
+// jsdom provides random bytes but omits the browser's cryptographic digest API.
+if (!globalThis.crypto.subtle) {
+    const { webcrypto } = await vi.importActual<{ webcrypto: Crypto }>("node:crypto");
+    Object.defineProperty(globalThis.crypto, "subtle", { value: webcrypto.subtle, configurable: true });
+}
+
+// jsdom does not implement native dialog lifecycle or its initial focus step.
+if (!HTMLDialogElement.prototype.showModal) {
+    HTMLDialogElement.prototype.showModal = function () {
+        this.open = true;
+        this.querySelector<HTMLElement>("[autofocus], input:not([disabled]), button:not([disabled]), [tabindex]")?.focus();
+    };
+    HTMLDialogElement.prototype.close = function () { this.open = false; };
+}
+
 // structuredClone polyfill (CampaignCreatePage uses it)
 if (typeof globalThis.structuredClone === "undefined") {
     globalThis.structuredClone = (obj: unknown) =>
@@ -63,6 +78,7 @@ if (typeof globalThis.localStorage === "undefined") {
 
 beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
 });
 
 // Suppress jsdom requestSubmit warning

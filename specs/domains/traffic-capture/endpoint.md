@@ -17,17 +17,13 @@ type Origin struct {
 // Merger is the interface that the DB layer implements for recording merge
 // operations triggered by endpoint pattern collapses.
 type Merger interface {
+    CatalogueReader
     MergeRecordings(ctx context.Context, origin Origin,
         sourcePrefixes []string, targetPrefix string) (int, error)
-    ListDistinctPaths(ctx context.Context, origin Origin) ([]string, error)
-    ListOrigins(ctx context.Context) ([]Origin, error)
 }
 
-type Resolver struct {
-    mu     sync.Mutex
-    tries  map[Origin]*trieNode
-    merger Merger
-    logger zerolog.Logger
+type CatalogueReader interface {
+    ReadCataloguePage(ctx context.Context, after *CataloguePath, limit int) (CataloguePage, error)
 }
 ```
 
@@ -37,22 +33,19 @@ type Resolver struct {
 Creates an empty resolver. Call `RebuildFromDB` to populate the trie from existing recordings.
 
 ### `RebuildFromDB(ctx context.Context) error`
-Queries all origins and their distinct paths via the `Merger` interface, then inserts every path into the trie. Called once at startup. If it fails, the proxy starts with an empty trie and builds it incrementally.
+Reads ordered catalogue pages within a bounded budget at startup. A complete rebuild can merge detected collapses synchronously. A partial rebuild keeps the sampled trie and skips startup merges. A read error leaves the previous trie in place.
 
 ### `ObservePath(origin Origin, normalizedPath string) string`
 Records an already-normalised path for the given origin. Updates the trie. If the observation triggers a statistical collapse (a segment has exceeded the cardinality threshold), fires an async `MergeRecordings` call and returns the collapsed path. Otherwise returns the input path unchanged.
 
-### `NormalizePath(path string) string`
-Standalone heuristic function. Applies regex-based normalisation:
-- UUIDs (`/[0-9a-fA-F]{8}-...`) → `/{uuid}`
-- Numeric IDs (`/\d+`) → `/{id}`
-- ISO timestamps → `/{datetime}`
-- GitHub-style base58 IDs → `/{id}`
+### `RecordPath(ctx context.Context, origin Origin, path string, persist func(string) error) error`
+The recorder uses this method to apply known path patterns, persist the capture, and submit catalogue reconciliation after the write succeeds.
 
-Returns the path with dynamic segments replaced. This is called by the recorder before `ObservePath`.
+### `NormalizePath(path string) string`
+Standalone heuristic function. Recognized UUIDs, numeric IDs, long hexadecimal strings, hashed filenames and high-entropy tokens use the common `{_}` placeholder. The recorder normalizes its catalogue path before calling `RecordPath`.
 
 ### `SplitPathSegments(path string) []string`
-Splits a path into segments, preserving leading/trailing slashes and handling edge cases (root path, double slashes).
+Returns path segments while preserving empty segments and trailing slashes. Slash structure never collapses into a parameter; `/` returns no segments.
 
 ## Two-Phase Normalization
 
@@ -60,7 +53,7 @@ Splits a path into segments, preserving leading/trailing slashes and handling ed
 `NormalizePath()` uses regex patterns to identify well-known parameter types. This is cheap, synchronous, and catches obvious cases without statistical analysis.
 
 ### Phase 2: Statistical (Trie-based)
-The resolver maintains a segment trie per origin. Each node tracks how many distinct values have been observed at that segment position. When the distinct value count exceeds a threshold (default 5 within a configurable window), the segment is collapsed to `{_}` and all recordings matching that prefix are merged in the database.
+The resolver maintains a segment trie per origin. A collapse needs at least three literal children and a ratio of literal children to observations greater than 0.3. If a `{_}` sibling already exists, two literal children suffice. Database reconciliation preserves recordings referenced by campaigns or findings.
 
 ## Trie Structure
 
@@ -71,7 +64,7 @@ Trie:
   /
   └── api/
       └── v1/
-          ├── users/     ← collapsed to {_} after 5+ distinct values observed
+          ├── users/     ← child IDs can collapse to {_}
           │   └── ...
           ├── orders/    ← collapsed to {_}
           │   └── ...
@@ -79,31 +72,23 @@ Trie:
 ```
 
 Each `trieNode` tracks:
-- `segment`: the path segment literal
 - `children`: map of child segments → child nodes
-- `valueSet`: set of distinct values seen at this position (for collapse detection)
+- `observationCount`: the distinct recording paths observed through the node
 - `collapsed`: whether this node has been collapsed to `{_}`
 
 ## Collapse Detection
 
-When `ObservePath` is called:
-1. Walk the trie, inserting segments
-2. At each level, add the segment value to `valueSet`
-3. If `len(valueSet) >= threshold` and not yet collapsed:
-   - Mark node as collapsed
-   - Fire async goroutine: `merger.MergeRecordings(ctx, origin, sourcePrefixes, targetPattern)`
-   - The merge rewrites `target_path` for all recordings matching the source prefixes
-   - Returns the collapsed path pattern
+After a capture is acknowledged, the resolver observes its path in the trie and checks the affected positions for collapse. A collapse queues a catalogue rewrite for its source prefixes. Bounded worker shards preserve merge order for each origin. The resolver retries the same rewrite until storage acknowledges it or the resolver shuts down.
 
 ## Invariants
 
-- `NormalizePath()` is called before `ObservePath()`. The heuristic phase always runs first.
+- The recorder calls `NormalizePath()` before `RecordPath()`.
 - Path normalisation is idempotent. Calling `NormalizePath` twice produces the same result.
 - The trie is per-origin. A path like `/api/users/123` on `https://api.example.com:443` is tracked independently from the same path on `https://api.example.com:8443`.
 - `ObservePath` accepts only normalized paths as input. Passing a raw path may prevent proper collapse detection.
 - Merge operations are asynchronous. The recording is already persisted before the merge fires. A failed merge does not affect the recording.
-- `RebuildFromDB` errors are non-fatal. The resolver starts with an empty trie and rebuilds as traffic arrives.
-- The resolver's mutex protects all trie operations. `ObservePath` and `RebuildFromDB` cannot run concurrently.
+- `RebuildFromDB` errors are non-fatal. Later captures can populate the trie incrementally.
+- The resolver's state mutex protects trie operations. Writer barriers coordinate catalogue rebuild, merges and capture writes.
 
 ## Dependencies
 
@@ -113,8 +98,8 @@ When `ObservePath` is called:
 
 ## Edge Cases
 
-- **Root path (`/`)**: Returns `"/"`. Single segment.
+- **Root path (`/`)**: `NormalizePath` returns `"/"`; `SplitPathSegments` returns no segments.
 - **Empty path**: Returns `""`.
-- **Path with trailing slash**: Preserved in normalization. `/users/123/` → `/users/{id}/`.
+- **Path with trailing slash**: Preserved in normalization. `/users/123/` → `/users/{_}/`.
 - **All segments already collapsed**: `ObservePath` returns the path unchanged.
-- **Merge times out**: The merge goroutine has a 60-second deadline. On timeout, it logs a warning and the collapse retries on the next observation.
+- **Merge times out**: Each merge attempt has a 60-second deadline. The resolver retries with backoff without waiting for another capture.

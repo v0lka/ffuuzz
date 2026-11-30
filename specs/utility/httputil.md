@@ -2,14 +2,14 @@
 
 ## Responsibility
 
-Provides shared HTTP helpers used by the MITM proxy and API server: hop-by-hop header stripping, size-limited body buffering with truncation tracking, tee readers for mirrored reads, header copying, request ID generation, and HTTP server construction.
+Provides shared HTTP helpers used by the MITM proxy and API server: hop-by-hop header stripping, size-limited body buffering with truncation tracking, tee readers for mirrored reads, header copying, request ID generation, and pending connection tracking.
 
 ## Key Files
 
 | File | Role |
 |------|------|
 | `internal/httputil/http.go` | `RemoveHopByHop`, `CopyHeaders`, `LimitedBuffer`, `TeeReadCloser` |
-| `internal/httputil/server.go` | `ServerParams`, `NewHTTPServer` |
+| `internal/httputil/pending_connections.go` | `PendingConnections` for unclaimed socket shutdown |
 | `internal/httputil/reqid.go` | `NewRequestID` |
 
 ## Core Types
@@ -22,22 +22,13 @@ type LimitedBuffer struct { ... }
 type TeeReadCloser struct { ... }
 // Mirrors reads to a secondary writer while preserving close semantics.
 // Returns the original reader when either input is nil.
-
-type ServerParams struct {
-    Addr              string
-    Handler           http.Handler
-    ReadTimeout       time.Duration
-    ReadHeaderTimeout time.Duration
-    WriteTimeout      time.Duration
-    IdleTimeout       time.Duration
-}
 ```
 
 ## Public API
 
 ### `RemoveHopByHop(h http.Header)`
 
-Strips hop-by-hop headers from the given header map. Removes: `Connection`, `Proxy-Connection`, `Keep-Alive`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`. Called by the MITM proxy before recording (but after forwarding to origin).
+Strips hop-by-hop headers from the given header map, including fields named by `Connection`. The MITM proxy calls it on the outbound request before forwarding to the origin and on the received response before forwarding headers to the client and recording. See the header policy below.
 
 ### `CopyHeaders(dst, src http.Header)`
 
@@ -56,9 +47,11 @@ Methods:
 
 Returns a reader that mirrors all reads to `w`. When `r` or `w` is `nil`, returns `r` directly (no-op tee). The `Close()` method delegates to `r.Close()`.
 
-### `NewHTTPServer(p ServerParams) *http.Server`
+### `PendingConnections`
 
-Constructs a `*http.Server` with timeout configuration from `ServerParams`.
+`Track` observes connection state; `StopAdmission` closes sockets which have not
+entered a handler and rejects late accepts. The zero value is ready to use. Each
+server constructs its own `http.Server` and wires the tracker where needed.
 
 ### `NewRequestID() string`
 
@@ -99,11 +92,13 @@ Close():
 
 ### Hop-by-Hop Header List
 
-The complete list of headers removed by `RemoveHopByHop`:
+In addition to every field named by `Connection`, `RemoveHopByHop` removes these headers:
 
 ```
 Connection
 Proxy-Connection
+Proxy-Authenticate
+Proxy-Authorization
 Keep-Alive
 TE
 Trailer
@@ -111,7 +106,7 @@ Transfer-Encoding
 Upgrade
 ```
 
-These are stripped from the recorded `TxRecord` but the original headers are sent to the upstream server.
+These headers are removed before forwarding and are absent from the recorded `TxRecord`. The source of truth is [`RemoveHopByHop`](../../internal/httputil/http.go).
 
 ## Invariants
 
@@ -128,8 +123,8 @@ These are stripped from the recorded `TxRecord` but the original headers are sen
 |---------|----------|
 | `bytes` | `bytes.Buffer` for `LimitedBuffer` |
 | `io` | `io.ReadCloser`, `io.Writer` interfaces |
-| `net/http` | `http.Header`, `http.Handler`, `http.Server` |
-| `time` | `time.Duration` for server timeouts |
+| `net/http` | `http.Header`, `http.ConnState` |
+| `net`, `sync` | Pending connection ownership |
 | `github.com/google/uuid` | UUID v4 generation for request IDs |
 
 ## Edge Cases

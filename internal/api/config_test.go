@@ -2,18 +2,22 @@ package api
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/rs/zerolog"
 )
+
+type configTestServer struct {
+	*Server
+	envPath string
+}
 
 // newTestServerWithEnv creates a test server with a temporary .env file.
 // envContent is the initial .env file content; returns the server and cleanup func.
-func newTestServerWithEnv(t *testing.T, envContent string) (*Server, func()) {
+func newTestServerWithEnv(t *testing.T, envContent string) (*configTestServer, func()) {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -24,27 +28,14 @@ func newTestServerWithEnv(t *testing.T, envContent string) (*Server, func()) {
 		}
 	}
 
-	srv := NewServer(ServerConfig{
-		Addr:       ":0",
-		Recordings: &mockRecordingStore{},
-		Campaigns:  &mockCampaignStore{},
-		Findings:   &mockFindingStore{},
-		Artifacts:  &mockArtifactStore{},
-		Health:     &mockHealthChecker{},
-		Logger:     zerolog.Nop(),
-		EnvPath:    envPath,
-	})
+	srv := newTestServer(t, func(cfg *testServerConfig) { cfg.EnvPath = envPath })
 
 	cleanup := func() {
 		// temp dir cleaned automatically by t.TempDir()
 	}
 
-	return srv, cleanup
+	return &configTestServer{Server: srv, envPath: envPath}, cleanup
 }
-
-// ---------------------------------------------------------------------------
-// GET /api/v1/config tests
-// ---------------------------------------------------------------------------
 
 func TestGetConfig_ReturnsDefaultsWhenNoEnvFile(t *testing.T) {
 	srv, cleanup := newTestServerWithEnv(t, "")
@@ -63,9 +54,8 @@ func TestGetConfig_ReturnsDefaultsWhenNoEnvFile(t *testing.T) {
 		t.Fatalf("json.Unmarshal: %v", err)
 	}
 
-	// Verify defaults
-	if resp.APIAddress != ":8081" {
-		t.Errorf("api_address = %q, want :8081", resp.APIAddress)
+	if resp.APIAddress != "127.0.0.1:8081" {
+		t.Errorf("api_address = %q, want 127.0.0.1:8081", resp.APIAddress)
 	}
 	if resp.Workers != 8 {
 		t.Errorf("workers = %d, want 8", resp.Workers)
@@ -184,10 +174,6 @@ func TestGetConfig_InvalidDurationFallsBackToDefault(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// PUT /api/v1/config tests
-// ---------------------------------------------------------------------------
-
 func TestUpdateConfig_ValidatesDuration(t *testing.T) {
 	srv, cleanup := newTestServerWithEnv(t, "")
 	defer cleanup()
@@ -252,8 +238,9 @@ func TestUpdateConfig_ValidatesEnum(t *testing.T) {
 }
 
 func TestUpdateConfig_WritesToEnvFile(t *testing.T) {
+	t.Setenv("FFUUZZ_API_TOKEN", strings.Repeat("test-token", 4))
 	initial := `# Server
-FFUUZZ_API_ADDRESS=:8081
+FFUUZZ_API_ADDRESS=127.0.0.1:8081
 
 # Performance
 FFUUZZ_WORKERS=8
@@ -286,8 +273,8 @@ FFUUZZ_WORKERS=8
 		t.Errorf("expected # Performance comment preserved, got:\n%s", content)
 	}
 	// API address should be unchanged
-	if !strings.Contains(content, "FFUUZZ_API_ADDRESS=:8081") {
-		t.Errorf("expected FFUUZZ_API_ADDRESS=:8081 unchanged, got:\n%s", content)
+	if !strings.Contains(content, "FFUUZZ_API_ADDRESS=127.0.0.1:8081") {
+		t.Errorf("expected FFUUZZ_API_ADDRESS=127.0.0.1:8081 unchanged, got:\n%s", content)
 	}
 }
 
@@ -300,7 +287,7 @@ FFUUZZ_API_ADDRESS=:8081
 	defer cleanup()
 
 	// Set API address to default — should comment it out
-	body := `{"api_address": ":8081"}`
+	body := `{"api_address": "127.0.0.1:8081"}`
 	req := httptest.NewRequest("PUT", "/api/v1/config", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -445,7 +432,9 @@ func TestUpdateConfig_UpdatesAPIKey(t *testing.T) {
 }
 
 func TestUpdateConfig_AppendsNewKeys(t *testing.T) {
-	initial := `FFUUZZ_API_ADDRESS=:9090
+	t.Setenv("FFUUZZ_API_TOKEN", strings.Repeat("test-token", 4))
+	t.Setenv("FFUUZZ_PROXY_TOKEN", strings.Repeat("test-token", 4))
+	initial := `FFUUZZ_API_ADDRESS=127.0.0.1:9090
 `
 	srv, cleanup := newTestServerWithEnv(t, initial)
 	defer cleanup()
@@ -465,6 +454,39 @@ func TestUpdateConfig_AppendsNewKeys(t *testing.T) {
 
 	if !strings.Contains(content, "FFUUZZ_PROXY_ADDRESS=:8085") {
 		t.Errorf("new key not appended:\n%s", content)
+	}
+}
+
+func TestUpdateConfig_RejectsNetworkAPIWithoutTLSBeforePublication(t *testing.T) {
+	t.Setenv("FFUUZZ_API_TOKEN", strings.Repeat("test-token", 4))
+	t.Setenv("FFUUZZ_API_TLS_CERT", "")
+	t.Setenv("FFUUZZ_API_TLS_KEY", "")
+	const initial = "# retain this file\nFFUUZZ_API_ADDRESS=127.0.0.1:8081\n"
+	srv, cleanup := newTestServerWithEnv(t, initial)
+	defer cleanup()
+	req := httptest.NewRequest("PUT", "/api/v1/config", strings.NewReader(`{"api_address":"0.0.0.0:8081"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.router.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", w.Code)
+	}
+	var response struct {
+		Error  string `json:"error"`
+		Fields []struct {
+			Field   string `json:"field"`
+			Message string `json:"message"`
+		} `json:"fields"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Error != "VALIDATION_FAILED" || len(response.Fields) != 1 || response.Fields[0].Field != "api_address" || !strings.Contains(response.Fields[0].Message, "requires TLS") {
+		t.Fatal("TLS failure lost its public field description")
+	}
+	data, err := os.ReadFile(srv.envPath)
+	if err != nil || string(data) != initial {
+		t.Fatal("rejected settings changed the saved file", err)
 	}
 }
 
@@ -490,16 +512,7 @@ func TestUpdateConfig_CreatesEnvFileIfMissing(t *testing.T) {
 	dir := t.TempDir()
 	envPath := filepath.Join(dir, ".env")
 
-	srv := NewServer(ServerConfig{
-		Addr:       ":0",
-		Recordings: &mockRecordingStore{},
-		Campaigns:  &mockCampaignStore{},
-		Findings:   &mockFindingStore{},
-		Artifacts:  &mockArtifactStore{},
-		Health:     &mockHealthChecker{},
-		Logger:     zerolog.Nop(),
-		EnvPath:    envPath,
-	})
+	srv := newTestServer(t, func(cfg *testServerConfig) { cfg.EnvPath = envPath })
 
 	body := `{"workers": 24}`
 	req := httptest.NewRequest("PUT", "/api/v1/config", strings.NewReader(body))
@@ -556,7 +569,7 @@ func TestUpdateConfig_NestedLLMFields(t *testing.T) {
 	srv, cleanup := newTestServerWithEnv(t, initial)
 	defer cleanup()
 
-	body := `{"llm": {"enabled": true, "provider": "openai", "max_tokens": 8192}}`
+	body := `{"llm": {"enabled": true, "provider": "openai", "max_tokens": 8192, "context_tokens": 16384}}`
 	req := httptest.NewRequest("PUT", "/api/v1/config", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -577,6 +590,26 @@ func TestUpdateConfig_NestedLLMFields(t *testing.T) {
 	}
 	if !strings.Contains(content, "FFUUZZ_LLM_MAX_TOKENS=8192") {
 		t.Errorf("LLM max tokens not updated:\n%s", content)
+	}
+	if !strings.Contains(content, "FFUUZZ_LLM_CONTEXT_TOKENS=16384") {
+		t.Errorf("explicit loaded context not updated:\n%s", content)
+	}
+}
+
+func TestUpdateConfig_LLMOutputMustFitConfiguredContext(t *testing.T) {
+	initial := "FFUUZZ_LLM_ENABLED=false\n"
+	srv, cleanup := newTestServerWithEnv(t, initial)
+	defer cleanup()
+	req := httptest.NewRequest("PUT", "/api/v1/config", strings.NewReader(`{"llm":{"enabled":true,"max_tokens":8192,"context_tokens":8192}}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.router.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("output exhausting the configured context was accepted: %d", w.Code)
+	}
+	data, err := os.ReadFile(srv.envPath)
+	if err != nil || string(data) != initial {
+		t.Fatal("invalid context/output configuration was partially saved", err)
 	}
 }
 
@@ -604,5 +637,33 @@ func TestUpdateConfig_NestedCertCacheFields(t *testing.T) {
 	}
 	if !strings.Contains(content, "FFUUZZ_CERT_MEMORY_ONLY=true") {
 		t.Errorf("cert memory only not updated:\n%s", content)
+	}
+}
+
+// Rejected saves leave the original file byte-for-byte unchanged.
+func TestConfigSaveValidatesMergedSettingsBeforePublication(t *testing.T) {
+	for _, tc := range []struct{ name, initial, patch string }{
+		{"address", "# preserved\n", `{"api_address":"not-an-address"}`},
+		{"network token", "# preserved\n", `{"api_address":"0.0.0.0:8081"}`},
+		{"merged enabled model", "FFUUZZ_LLM_ENABLED=true\n", `{"llm":{"model":""}}`},
+		{"invalid existing listener", "FFUUZZ_PROXY_ADDRESS=bad\n", `{"workers":12}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FFUUZZ_API_TOKEN", "")
+			t.Setenv("FFUUZZ_PROXY_TOKEN", "")
+			srv, cleanup := newTestServerWithEnv(t, tc.initial)
+			defer cleanup()
+			req := httptest.NewRequest("PUT", "/api/v1/config", strings.NewReader(tc.patch))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			srv.router.ServeHTTP(w, req)
+			if w.Code != 400 {
+				t.Fatalf("invalid save: %d %s", w.Code, w.Body.String())
+			}
+			data, err := os.ReadFile(srv.envPath)
+			if err != nil || string(data) != tc.initial {
+				t.Fatal("invalid configuration was published", err)
+			}
+		})
 	}
 }

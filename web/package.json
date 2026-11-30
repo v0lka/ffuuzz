@@ -5,12 +5,16 @@
     "type": "module",
     "scripts": {
         "dev": "vite",
-        "build": "tsc -b && vite build && node -e \"require('fs').writeFileSync('dist/.gitkeep','Placeholder for Go embed\\n')\"",
+        "build": "node scripts/control-api.mjs --check && tsc -b && vite build && node -e \"require('fs').writeFileSync('dist/.gitkeep','Placeholder for Go embed\\n')\"",
         "preview": "vite preview",
-        "lint": "tsc --noEmit",
-        "test": "vitest run",
-        "test:watch": "vitest",
-        "test:coverage": "vitest run --coverage"
+        "lint": "node scripts/control-api.mjs --check && tsc --noEmit && biome lint src && biome format .",
+        "lint:hooks": "biome lint src",
+        "lint:format": "biome format .",
+        "test": "node scripts/control-api.mjs --check && vitest run",
+        "test:watch": "node scripts/control-api.mjs --check && vitest",
+        "test:coverage": "node scripts/control-api.mjs --check && vitest run --coverage",
+        "generate:api": "node scripts/control-api.mjs",
+        "check:api": "node scripts/control-api.mjs --check"
     },
     "dependencies": {
         "@tanstack/react-query": "^5.75.0",
@@ -19,9 +23,10 @@
         "react": "^19.1.0",
         "react-dom": "^19.1.0",
         "react-error-boundary": "^6.1.1",
-        "react-router-dom": "^7.6.1"
+        "react-router-dom": "^7.18.4"
     },
     "devDependencies": {
+        "@biomejs/biome": "2.6.2",
         "@tailwindcss/vite": "^4.1.7",
         "@testing-library/jest-dom": "^6.9.1",
         "@testing-library/react": "^16.3.2",
@@ -29,12 +34,15 @@
         "@types/react": "^19.1.4",
         "@types/react-dom": "^19.1.5",
         "@vitejs/plugin-react": "^4.5.2",
-        "@vitest/coverage-v8": "^4.1.6",
+        "@vitest/coverage-v8": "^4.1.12",
         "daisyui": "^5.0.38",
         "jsdom": "^29.1.1",
         "tailwindcss": "^4.1.7",
         "typescript": "~5.8.3",
-        "vite": "^6.3.5",
-        "vitest": "^4.1.6"
+        "vite": "^6.4.4",
+        "vitest": "^4.1.12"
+    },
+    "engines": {
+        "node": "24.x"
     }
 }

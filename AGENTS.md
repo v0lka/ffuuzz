@@ -1,79 +1,27 @@
-# FFUUZZ Development Guide
+# FFUUZZ development guide
 
-## Specifications
+## References
 
-Detailed system specs live in `specs/`. Before making structural changes, read the relevant spec:
+- Find the relevant specification in [specs/INDEX.md](specs/INDEX.md); follow the [spec rules](specs/META.md) and [workflows](specs/WORKFLOW.md).
+- Follow the [application boundaries](specs/architecture/layers.md) and [frontend state ownership](specs/architecture/frontend.md).
+- See [README.md](README.md) for setup and [docs/contributing.md](docs/contributing.md#checks) for checks.
 
-- Start with [`specs/INDEX.md`](specs/INDEX.md) to find the right document for your task.
-- [`specs/META.md`](specs/META.md) defines spec formats, layer architecture, and update rules.
-- [`specs/WORKFLOW.md`](specs/WORKFLOW.md) provides step-by-step workflows for common development tasks.
+## Working rules
 
-## Quick Reference
+- Fix each guarantee at its owner. Reuse existing mechanisms; retain separate checks that protect different boundaries.
+- REST/MCP use application capabilities. Consumers define narrow ports; CLI selects implementations. Preserve the dependency rules.
+- Preserve existing callers and persisted data. Keep command identity, accepted-work ownership, cancellation, retry, persistence and shutdown guarantees.
+- Keep form drafts, requests and subscriptions with their existing owners when reorganizing UI code.
+- Follow the [Control API contract](specs/contracts/control-api.openapi.json), including route-specific pagination and empty responses. Regenerate and check contracts when wire types change.
+- Test with isolated data. PostgreSQL integration requires an explicitly disposable database; report skipped or blocked checks separately from passes.
+- Keep runtime settings, keys, recordings and model files private; see [repository contents](docs/contributing.md#repository-contents).
+- Update affected specifications and links when behavior, contracts or file ownership change.
 
-### Building and Running
+## Build and checks
 
 ```bash
-make build                  # Build frontend + backend → ./ffuuzz
-make test                   # Run all Go tests with race detector
-make lint                   # Lint frontend and backend
-docker-compose up -d        # Start PostgreSQL
-./ffuuzz serve              # Run the full application
+make build
+make test
+(cd web && npm test)
+make lint
 ```
-
-### Project Structure
-
-```
-ffuuzz/
-├── cmd/ffuuzz/main.go      # Entry point
-├── internal/               # All Go packages (see specs/architecture/layers.md)
-│   ├── cli/                # CLI entry point, composition root
-│   ├── api/                # Gin REST API + SPA serving
-│   ├── engine/             # Fuzzing engine + worker pool
-│   ├── mitm/               # MITM proxy
-│   ├── mutate/             # Mutation pipeline
-│   ├── anomaly/            # Anomaly detectors
-│   ├── triage/             # Finding triage + minimization
-│   ├── model/              # Core domain types (zero internal deps)
-│   ├── db/                 # PostgreSQL stores + migrations
-│   ├── recorder/           # Traffic recording
-│   ├── replayer/           # HTTP replay
-│   ├── corpus/             # Seed loading + baselines
-│   ├── endpoint/           # Path normalization + trie
-│   ├── store/              # TLS cert store
-│   ├── config/             # Configuration loading
-│   ├── metrics/            # Prometheus metrics
-│   ├── logging/            # Zerolog factory
-│   ├── httputil/           # HTTP helpers
-│   ├── diff/               # Transaction diffing
-│   └── report/             # Report generation
-├── web/                    # React 19 SPA (embedded into Go binary)
-├── docs/                   # User documentation
-├── specs/                  # System specifications (agent-oriented)
-└── docker-compose.yml      # PostgreSQL service
-```
-
-### Key Conventions
-
-- **Layer architecture**: Boundary → Domain → Infrastructure → Utility. See [`specs/architecture/layers.md`](specs/architecture/layers.md).
-- **Interface ownership**: Consumers define interfaces (e.g., `api.RecordingStore`, `engine.CampaignStore`). `db` implements them.
-- **Composition root**: All wiring in `internal/cli/serve.go:runServe()`.
-- **Config**: Environment variables (`FFUUZZ_*`) then CLI flags. See `internal/config/config.go`.
-- **Testing**: `go test ./... -race`. Use `sqlmock` for DB tests.
-- **CI**: GitHub Actions run tests + linter on every push/PR.
-
-### API Conventions
-
-- All routes under `/api/v1/`
-- Pagination: `limit` (default 50, max 50) + `offset` (default 0, max 1M)
-- Error format: `{"error": "CODE", "message": "...", "request_id": "..."}`
-- `X-Request-ID` auto-injected if not provided (format: `YYYYMMDD-UUIDv4`)
-- SSE streaming at `/api/v1/campaigns/:id/stream`
-- Empty lists: HTTP 204 No Content
-
-### Frontend Conventions
-
-- React 19 + TypeScript + Tailwind CSS v4 + daisyUI v5
-- Client state: TanStack Query (`@tanstack/react-query`)
-- Routing: React Router v7 (basename `/ui`)
-- Build: Vite 6, output embedded into Go binary
-- Theme: Light/dark toggle persisted via `data-theme` attribute

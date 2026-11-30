@@ -1,0 +1,455 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none" role="img" aria-labelledby="animation-title animation-description">
+  <title id="animation-title">Lemur — animated brow arches</title>
+  <desc id="animation-description">Looks right, left and straight ahead. Six vector frames in a two-second loop on a transparent background.</desc>
+  <g id="animation-frame-01" opacity="1">
+    <animate attributeName="opacity" values="1;0;0;0;0;0;1" keyTimes="0;0.06;0.2;0.28;0.6;0.7;1" dur="2s" begin="0s" repeatCount="indefinite" calcMode="discrete" />
+    <defs>
+      <clipPath id="f01-eye-left-aperture" clipPathUnits="userSpaceOnUse">
+        <polygon points="161,276 241,286 241,312 161,307" />
+      </clipPath>
+      <clipPath id="f01-eye-right-aperture" clipPathUnits="userSpaceOnUse">
+        <polygon points="270,277 350,266 350,319 270,319" />
+      </clipPath>
+    </defs>
+    <g id="f01-ears">
+      <g id="f01-ear-left">
+        <path id="f01-ear-left-outline" fill="#291918" d="M17 103 40 96 222 211 181 273 130 305 84 268 39 184 13 123Z" />
+        <path id="f01-ear-left-interior" fill="#5C4D4C" d="M30 113 42 110 201 212 132 285 95 255 53 177Z" />
+        <path id="f01-ear-left-inner-fold" fill="#291918" d="M58 142 154 205 143 250 132 274 111 229Z" />
+      </g>
+      <g id="f01-ear-right">
+        <path id="f01-ear-right-outline" fill="#291918" d="M495 103 472 96 290 211 331 273 382 305 428 268 473 184 499 123Z" />
+        <path id="f01-ear-right-interior" fill="#5C4D4C" d="M482 113 470 110 311 212 380 285 417 255 459 177Z" />
+        <path id="f01-ear-right-inner-fold" fill="#291918" d="M454 142 358 205 369 250 380 274 401 229Z" />
+      </g>
+    </g>
+    <g id="f01-head">
+      <path id="f01-head-outline" fill="#291918" d="M115 162 216 213 235 209 231 185 252 204 260 204 281 185 277 209 296 213 397 162 377 232 396 274 383 297 398 315 383 319 405 337 377 343 365 377 344 365 291 402 271 414 241 414 221 402 168 365 147 377 135 343 107 337 129 319 114 315 129 297 116 274 135 232Z" />
+      <path id="f01-head-fur" fill="#E9D5C0" d="M128 178 214 222 243 215 242 205 250 213 262 213 270 205 269 215 298 222 384 178 368 232 386 273 374 298 383 311 369 316 386 332 371 335 361 363 344 353 285 394 267 406 245 406 227 394 168 353 151 363 141 335 126 332 143 316 129 311 138 298 126 273 144 232Z" />
+      <path id="f01-ear-left-fur" fill="#FCF9EC" d="M128 178 207 220 173 245 145 275 144 232Z" />
+      <path id="f01-ear-right-fur" fill="#FCF9EC" d="M384 178 305 220 339 245 367 275 368 232Z" />
+      <path id="f01-ear-left-fur-tuft-upper" fill="#E9D5C0" d="M136 205 122 200 143 227Z" />
+      <path id="f01-ear-left-fur-tuft-lower" fill="#E9D5C0" d="M144 236 129 232 145 259Z" />
+      <path id="f01-ear-right-fur-tuft-upper" fill="#E9D5C0" d="M376 205 390 200 369 227Z" />
+      <path id="f01-ear-right-fur-tuft-lower" fill="#E9D5C0" d="M368 236 383 232 367 259Z" />
+      <path id="f01-muzzle" fill="#FCF9EC" d="M174 325 199 334 231 345 245 358 256 363 267 358 281 345 313 334 338 325 311 363 276 397 256 405 236 397 201 363Z" />
+      <path id="f01-cheek-left-patch" fill="#5C4D4C" d="M157 299 179 309 180 324 161 332 151 327 152 311Z" />
+      <path id="f01-cheek-right-patch" fill="#5C4D4C" d="M355 299 333 309 332 324 351 332 361 327 360 311Z" />
+    </g>
+    <g id="f01-eye-left">
+      <path id="f01-eye-left-mask" fill="#291918" d="M169 254 248 272 250 284 246 307 229 325 201 333 176 325 157 308 151 284 155 275 145 270Z" />
+      <g id="f01-eye-left-visible" clip-path="url(#f01-eye-left-aperture)">
+        <circle id="f01-eye-left-iris-rim" cx="201" cy="287" r="32" fill="#FC7C01" />
+        <circle id="f01-eye-left-iris" cx="201" cy="287" r="26" fill="#FCC901" />
+        <path id="f01-eye-left-highlight" fill="#FCF9EC" d="M202 285H209V292H202Z" />
+      </g>
+    </g>
+    <g id="f01-eye-right">
+      <path id="f01-eye-right-mask" fill="#291918" d="M342 251 263 270 261 284 265 307 282 325 310 333 335 325 354 308 360 284 356 275 366 267Z" />
+      <g id="f01-eye-right-visible" clip-path="url(#f01-eye-right-aperture)">
+        <circle id="f01-eye-right-iris-rim" cx="310" cy="287" r="32" fill="#FC7C01" />
+        <circle id="f01-eye-right-iris" cx="310" cy="287" r="26" fill="#FCC901" />
+        <path id="f01-eye-right-highlight" fill="#FCF9EC" d="M311 278H318V285H311Z" />
+      </g>
+    </g>
+    <g id="f01-pupil-left" clip-path="url(#f01-eye-left-aperture)">
+      <circle id="f01-pupil-left-shape" cx="211" cy="294" r="7" fill="#070707" />
+    </g>
+    <g id="f01-pupil-right" clip-path="url(#f01-eye-right-aperture)">
+      <circle id="f01-pupil-right-shape" cx="320" cy="287" r="7" fill="#070707" />
+    </g>
+    <g id="f01-brow-ridge-left">
+      <path id="f01-brow-ridge-left-underside" fill="#291918" d="M145 270 169 254 248 272 250 284 241 286 161 276 151 278Z" />
+      <path id="f01-brow-ridge-left-top" fill="#E9D5C0" d="M153 254 173 223 204 227 241 246 242 253 171 238Z" />
+      <path id="f01-brow-ridge-left-front" fill="#FCF9EC" d="M153 254 171 238 242 253 248 272 169 254 145 270Z" />
+    </g>
+    <g id="f01-brow-ridge-right">
+      <path id="f01-brow-ridge-right-underside" fill="#291918" d="M366 267 342 251 263 270 261 284 270 277 350 266 360 278Z" />
+      <path id="f01-brow-ridge-right-top" fill="#E9D5C0" d="M358 251 338 220.051 307 224.443 270 243.911 269 250.924 340 235.025Z" />
+      <path id="f01-brow-ridge-right-front" fill="#FCF9EC" d="M358 251 340 235.025 269 250.924 263 270 342 251 366 267Z" />
+    </g>
+    <g id="f01-nose">
+      <path id="f01-nose-shape" fill="#070707" d="M243 340H269L267 348 260 355H252L245 348Z" />
+    </g>
+    <g id="f01-mouth">
+      <path id="f01-mouth-stem" fill="#070707" d="M254.5 352H257.5V382H254.5Z" />
+      <path id="f01-mouth-smile" fill="#070707" d="M234 378H278V382H234Z" />
+    </g>
+  </g>
+  <g id="animation-frame-02" opacity="0">
+    <animate attributeName="opacity" values="0;1;0;0;0;0;0" keyTimes="0;0.06;0.2;0.28;0.6;0.7;1" dur="2s" begin="0s" repeatCount="indefinite" calcMode="discrete" />
+    <defs>
+      <clipPath id="f02-eye-left-aperture" clipPathUnits="userSpaceOnUse">
+        <polygon points="161,277 241,288 241,308 161,303" />
+      </clipPath>
+      <clipPath id="f02-eye-right-aperture" clipPathUnits="userSpaceOnUse">
+        <polygon points="270,276 350,264 350,319 270,319" />
+      </clipPath>
+    </defs>
+    <g id="f02-ears">
+      <g id="f02-ear-left">
+        <path id="f02-ear-left-outline" fill="#291918" d="M17 103 40 96 222 211 181 273 130 305 84 268 39 184 13 123Z" />
+        <path id="f02-ear-left-interior" fill="#5C4D4C" d="M30 113 42 110 201 212 132 285 95 255 53 177Z" />
+        <path id="f02-ear-left-inner-fold" fill="#291918" d="M58 142 154 205 143 250 132 274 111 229Z" />
+      </g>
+      <g id="f02-ear-right">
+        <path id="f02-ear-right-outline" fill="#291918" d="M495 103 472 96 290 211 331 273 382 305 428 268 473 184 499 123Z" />
+        <path id="f02-ear-right-interior" fill="#5C4D4C" d="M482 113 470 110 311 212 380 285 417 255 459 177Z" />
+        <path id="f02-ear-right-inner-fold" fill="#291918" d="M454 142 358 205 369 250 380 274 401 229Z" />
+      </g>
+    </g>
+    <g id="f02-head">
+      <path id="f02-head-outline" fill="#291918" d="M115 162 216 213 235 209 231 185 252 204 260 204 281 185 277 209 296 213 397 162 377 232 396 274 383 297 398 315 383 319 405 337 377 343 365 377 344 365 291 402 271 414 241 414 221 402 168 365 147 377 135 343 107 337 129 319 114 315 129 297 116 274 135 232Z" />
+      <path id="f02-head-fur" fill="#E9D5C0" d="M128 178 214 222 243 215 242 205 250 213 262 213 270 205 269 215 298 222 384 178 368 232 386 273 374 298 383 311 369 316 386 332 371 335 361 363 344 353 285 394 267 406 245 406 227 394 168 353 151 363 141 335 126 332 143 316 129 311 138 298 126 273 144 232Z" />
+      <path id="f02-ear-left-fur" fill="#FCF9EC" d="M128 178 207 220 173 245 145 275 144 232Z" />
+      <path id="f02-ear-right-fur" fill="#FCF9EC" d="M384 178 305 220 339 245 367 275 368 232Z" />
+      <path id="f02-ear-left-fur-tuft-upper" fill="#E9D5C0" d="M136 205 122 200 143 227Z" />
+      <path id="f02-ear-left-fur-tuft-lower" fill="#E9D5C0" d="M144 236 129 232 145 259Z" />
+      <path id="f02-ear-right-fur-tuft-upper" fill="#E9D5C0" d="M376 205 390 200 369 227Z" />
+      <path id="f02-ear-right-fur-tuft-lower" fill="#E9D5C0" d="M368 236 383 232 367 259Z" />
+      <path id="f02-muzzle" fill="#FCF9EC" d="M174 325 199 334 231 345 245 358 256 363 267 358 281 345 313 334 338 325 311 363 276 397 256 405 236 397 201 363Z" />
+      <path id="f02-cheek-left-patch" fill="#5C4D4C" d="M157 299 179 309 180 324 161 332 151 327 152 311Z" />
+      <path id="f02-cheek-right-patch" fill="#5C4D4C" d="M355 299 333 309 332 324 351 332 361 327 360 311Z" />
+    </g>
+    <g id="f02-eye-left">
+      <path id="f02-eye-left-mask" fill="#291918" d="M169 255 248 272 250 284 246 307 229 325 201 333 176 325 157 308 151 284 155 275 145 271Z" />
+      <g id="f02-eye-left-visible" clip-path="url(#f02-eye-left-aperture)">
+        <circle id="f02-eye-left-iris-rim" cx="201" cy="287" r="32" fill="#FC7C01" />
+        <circle id="f02-eye-left-iris" cx="201" cy="287" r="26" fill="#FCC901" />
+        <path id="f02-eye-left-highlight" fill="#FCF9EC" d="M205 287H212V294H205Z" />
+      </g>
+    </g>
+    <g id="f02-eye-right">
+      <path id="f02-eye-right-mask" fill="#291918" d="M342 249 263 268 261 284 265 307 282 325 310 333 335 325 354 308 360 284 356 275 366 265Z" />
+      <g id="f02-eye-right-visible" clip-path="url(#f02-eye-right-aperture)">
+        <circle id="f02-eye-right-iris-rim" cx="310" cy="287" r="32" fill="#FC7C01" />
+        <circle id="f02-eye-right-iris" cx="310" cy="287" r="26" fill="#FCC901" />
+        <path id="f02-eye-right-highlight" fill="#FCF9EC" d="M314 278H321V285H314Z" />
+      </g>
+    </g>
+    <g id="f02-pupil-left" clip-path="url(#f02-eye-left-aperture)">
+      <circle id="f02-pupil-left-shape" cx="214" cy="296" r="7" fill="#070707" />
+    </g>
+    <g id="f02-pupil-right" clip-path="url(#f02-eye-right-aperture)">
+      <circle id="f02-pupil-right-shape" cx="323" cy="287" r="7" fill="#070707" />
+    </g>
+    <g id="f02-brow-ridge-left">
+      <path id="f02-brow-ridge-left-underside" fill="#291918" d="M145 271 169 255 248 272 250 284 241 288 161 277 151 278Z" />
+      <path id="f02-brow-ridge-left-top" fill="#E9D5C0" d="M153 255 173 223.949 204 227.557 241 246.089 242 253.076 171 238.975Z" />
+      <path id="f02-brow-ridge-left-front" fill="#FCF9EC" d="M153 255 171 238.975 242 253.076 248 272 169 255 145 271Z" />
+    </g>
+    <g id="f02-brow-ridge-right">
+      <path id="f02-brow-ridge-right-underside" fill="#291918" d="M366 265 342 249 263 268 261 284 270 276 350 264 360 278Z" />
+      <path id="f02-brow-ridge-right-top" fill="#E9D5C0" d="M358 249 338 218.051 307 222.443 270 241.911 269 248.924 340 233.025Z" />
+      <path id="f02-brow-ridge-right-front" fill="#FCF9EC" d="M358 249 340 233.025 269 248.924 263 268 342 249 366 265Z" />
+    </g>
+    <g id="f02-nose">
+      <path id="f02-nose-shape" fill="#070707" d="M243 340H269L267 348 260 355H252L245 348Z" />
+    </g>
+    <g id="f02-mouth">
+      <path id="f02-mouth-stem" fill="#070707" d="M254.5 352H257.5V382H254.5Z" />
+      <path id="f02-mouth-smile" fill="#070707" d="M234 378H278V382H234Z" />
+    </g>
+  </g>
+  <g id="animation-frame-03" opacity="0">
+    <animate attributeName="opacity" values="0;0;1;0;0;0;0" keyTimes="0;0.06;0.2;0.28;0.6;0.7;1" dur="2s" begin="0s" repeatCount="indefinite" calcMode="discrete" />
+    <defs>
+      <clipPath id="f03-eye-left-aperture" clipPathUnits="userSpaceOnUse">
+        <polygon points="161,266 241,277 241,319 161,319" />
+      </clipPath>
+      <clipPath id="f03-eye-right-aperture" clipPathUnits="userSpaceOnUse">
+        <polygon points="270,286 350,276 350,307 270,312" />
+      </clipPath>
+    </defs>
+    <g id="f03-ears">
+      <g id="f03-ear-left">
+        <path id="f03-ear-left-outline" fill="#291918" d="M17 103 40 96 222 211 181 273 130 305 84 268 39 184 13 123Z" />
+        <path id="f03-ear-left-interior" fill="#5C4D4C" d="M30 113 42 110 201 212 132 285 95 255 53 177Z" />
+        <path id="f03-ear-left-inner-fold" fill="#291918" d="M58 142 154 205 143 250 132 274 111 229Z" />
+      </g>
+      <g id="f03-ear-right">
+        <path id="f03-ear-right-outline" fill="#291918" d="M495 103 472 96 290 211 331 273 382 305 428 268 473 184 499 123Z" />
+        <path id="f03-ear-right-interior" fill="#5C4D4C" d="M482 113 470 110 311 212 380 285 417 255 459 177Z" />
+        <path id="f03-ear-right-inner-fold" fill="#291918" d="M454 142 358 205 369 250 380 274 401 229Z" />
+      </g>
+    </g>
+    <g id="f03-head">
+      <path id="f03-head-outline" fill="#291918" d="M115 162 216 213 235 209 231 185 252 204 260 204 281 185 277 209 296 213 397 162 377 232 396 274 383 297 398 315 383 319 405 337 377 343 365 377 344 365 291 402 271 414 241 414 221 402 168 365 147 377 135 343 107 337 129 319 114 315 129 297 116 274 135 232Z" />
+      <path id="f03-head-fur" fill="#E9D5C0" d="M128 178 214 222 243 215 242 205 250 213 262 213 270 205 269 215 298 222 384 178 368 232 386 273 374 298 383 311 369 316 386 332 371 335 361 363 344 353 285 394 267 406 245 406 227 394 168 353 151 363 141 335 126 332 143 316 129 311 138 298 126 273 144 232Z" />
+      <path id="f03-ear-left-fur" fill="#FCF9EC" d="M128 178 207 220 173 245 145 275 144 232Z" />
+      <path id="f03-ear-right-fur" fill="#FCF9EC" d="M384 178 305 220 339 245 367 275 368 232Z" />
+      <path id="f03-ear-left-fur-tuft-upper" fill="#E9D5C0" d="M136 205 122 200 143 227Z" />
+      <path id="f03-ear-left-fur-tuft-lower" fill="#E9D5C0" d="M144 236 129 232 145 259Z" />
+      <path id="f03-ear-right-fur-tuft-upper" fill="#E9D5C0" d="M376 205 390 200 369 227Z" />
+      <path id="f03-ear-right-fur-tuft-lower" fill="#E9D5C0" d="M368 236 383 232 367 259Z" />
+      <path id="f03-muzzle" fill="#FCF9EC" d="M174 325 199 334 231 345 245 358 256 363 267 358 281 345 313 334 338 325 311 363 276 397 256 405 236 397 201 363Z" />
+      <path id="f03-cheek-left-patch" fill="#5C4D4C" d="M157 299 179 309 180 324 161 332 151 327 152 311Z" />
+      <path id="f03-cheek-right-patch" fill="#5C4D4C" d="M355 299 333 309 332 324 351 332 361 327 360 311Z" />
+    </g>
+    <g id="f03-eye-left">
+      <path id="f03-eye-left-mask" fill="#291918" d="M169 251 248 270 250 284 246 307 229 325 201 333 176 325 157 308 151 284 155 275 145 267Z" />
+      <g id="f03-eye-left-visible" clip-path="url(#f03-eye-left-aperture)">
+        <circle id="f03-eye-left-iris-rim" cx="201" cy="287" r="32" fill="#FC7C01" />
+        <circle id="f03-eye-left-iris" cx="201" cy="287" r="26" fill="#FCC901" />
+        <path id="f03-eye-left-highlight" fill="#FCF9EC" d="M182 278H189V285H182Z" />
+      </g>
+    </g>
+    <g id="f03-eye-right">
+      <path id="f03-eye-right-mask" fill="#291918" d="M342 254 263 272 261 284 265 307 282 325 310 333 335 325 354 308 360 284 356 275 366 270Z" />
+      <g id="f03-eye-right-visible" clip-path="url(#f03-eye-right-aperture)">
+        <circle id="f03-eye-right-iris-rim" cx="310" cy="287" r="32" fill="#FC7C01" />
+        <circle id="f03-eye-right-iris" cx="310" cy="287" r="26" fill="#FCC901" />
+        <path id="f03-eye-right-highlight" fill="#FCF9EC" d="M291 285H298V292H291Z" />
+      </g>
+    </g>
+    <g id="f03-pupil-left" clip-path="url(#f03-eye-left-aperture)">
+      <circle id="f03-pupil-left-shape" cx="191" cy="287" r="7" fill="#070707" />
+    </g>
+    <g id="f03-pupil-right" clip-path="url(#f03-eye-right-aperture)">
+      <circle id="f03-pupil-right-shape" cx="300" cy="294" r="7" fill="#070707" />
+    </g>
+    <g id="f03-brow-ridge-left">
+      <path id="f03-brow-ridge-left-underside" fill="#291918" d="M145 267 169 251 248 270 250 284 241 277 161 266 151 278Z" />
+      <path id="f03-brow-ridge-left-top" fill="#E9D5C0" d="M153 251 173 220.051 204 224.443 241 243.911 242 250.924 171 235.025Z" />
+      <path id="f03-brow-ridge-left-front" fill="#FCF9EC" d="M153 251 171 235.025 242 250.924 248 270 169 251 145 267Z" />
+    </g>
+    <g id="f03-brow-ridge-right">
+      <path id="f03-brow-ridge-right-underside" fill="#291918" d="M366 270 342 254 263 272 261 284 270 286 350 276 360 278Z" />
+      <path id="f03-brow-ridge-right-top" fill="#E9D5C0" d="M358 254 338 223 307 227 270 246 269 253 340 238Z" />
+      <path id="f03-brow-ridge-right-front" fill="#FCF9EC" d="M358 254 340 238 269 253 263 272 342 254 366 270Z" />
+    </g>
+    <g id="f03-nose">
+      <path id="f03-nose-shape" fill="#070707" d="M243 340H269L267 348 260 355H252L245 348Z" />
+    </g>
+    <g id="f03-mouth">
+      <path id="f03-mouth-stem" fill="#070707" d="M254.5 352H257.5V382H254.5Z" />
+      <path id="f03-mouth-smile" fill="#070707" d="M234 378H278V382H234Z" />
+    </g>
+  </g>
+  <g id="animation-frame-04" opacity="0">
+    <animate attributeName="opacity" values="0;0;0;1;0;0;0" keyTimes="0;0.06;0.2;0.28;0.6;0.7;1" dur="2s" begin="0s" repeatCount="indefinite" calcMode="discrete" />
+    <defs>
+      <clipPath id="f04-eye-left-aperture" clipPathUnits="userSpaceOnUse">
+        <polygon points="161,264 241,276 241,319 161,319" />
+      </clipPath>
+      <clipPath id="f04-eye-right-aperture" clipPathUnits="userSpaceOnUse">
+        <polygon points="270,288 350,277 350,303 270,308" />
+      </clipPath>
+    </defs>
+    <g id="f04-ears">
+      <g id="f04-ear-left">
+        <path id="f04-ear-left-outline" fill="#291918" d="M17 103 40 96 222 211 181 273 130 305 84 268 39 184 13 123Z" />
+        <path id="f04-ear-left-interior" fill="#5C4D4C" d="M30 113 42 110 201 212 132 285 95 255 53 177Z" />
+        <path id="f04-ear-left-inner-fold" fill="#291918" d="M58 142 154 205 143 250 132 274 111 229Z" />
+      </g>
+      <g id="f04-ear-right">
+        <path id="f04-ear-right-outline" fill="#291918" d="M495 103 472 96 290 211 331 273 382 305 428 268 473 184 499 123Z" />
+        <path id="f04-ear-right-interior" fill="#5C4D4C" d="M482 113 470 110 311 212 380 285 417 255 459 177Z" />
+        <path id="f04-ear-right-inner-fold" fill="#291918" d="M454 142 358 205 369 250 380 274 401 229Z" />
+      </g>
+    </g>
+    <g id="f04-head">
+      <path id="f04-head-outline" fill="#291918" d="M115 162 216 213 235 209 231 185 252 204 260 204 281 185 277 209 296 213 397 162 377 232 396 274 383 297 398 315 383 319 405 337 377 343 365 377 344 365 291 402 271 414 241 414 221 402 168 365 147 377 135 343 107 337 129 319 114 315 129 297 116 274 135 232Z" />
+      <path id="f04-head-fur" fill="#E9D5C0" d="M128 178 214 222 243 215 242 205 250 213 262 213 270 205 269 215 298 222 384 178 368 232 386 273 374 298 383 311 369 316 386 332 371 335 361 363 344 353 285 394 267 406 245 406 227 394 168 353 151 363 141 335 126 332 143 316 129 311 138 298 126 273 144 232Z" />
+      <path id="f04-ear-left-fur" fill="#FCF9EC" d="M128 178 207 220 173 245 145 275 144 232Z" />
+      <path id="f04-ear-right-fur" fill="#FCF9EC" d="M384 178 305 220 339 245 367 275 368 232Z" />
+      <path id="f04-ear-left-fur-tuft-upper" fill="#E9D5C0" d="M136 205 122 200 143 227Z" />
+      <path id="f04-ear-left-fur-tuft-lower" fill="#E9D5C0" d="M144 236 129 232 145 259Z" />
+      <path id="f04-ear-right-fur-tuft-upper" fill="#E9D5C0" d="M376 205 390 200 369 227Z" />
+      <path id="f04-ear-right-fur-tuft-lower" fill="#E9D5C0" d="M368 236 383 232 367 259Z" />
+      <path id="f04-muzzle" fill="#FCF9EC" d="M174 325 199 334 231 345 245 358 256 363 267 358 281 345 313 334 338 325 311 363 276 397 256 405 236 397 201 363Z" />
+      <path id="f04-cheek-left-patch" fill="#5C4D4C" d="M157 299 179 309 180 324 161 332 151 327 152 311Z" />
+      <path id="f04-cheek-right-patch" fill="#5C4D4C" d="M355 299 333 309 332 324 351 332 361 327 360 311Z" />
+    </g>
+    <g id="f04-eye-left">
+      <path id="f04-eye-left-mask" fill="#291918" d="M169 249 248 268 250 284 246 307 229 325 201 333 176 325 157 308 151 284 155 275 145 265Z" />
+      <g id="f04-eye-left-visible" clip-path="url(#f04-eye-left-aperture)">
+        <circle id="f04-eye-left-iris-rim" cx="201" cy="287" r="32" fill="#FC7C01" />
+        <circle id="f04-eye-left-iris" cx="201" cy="287" r="26" fill="#FCC901" />
+        <path id="f04-eye-left-highlight" fill="#FCF9EC" d="M179 278H186V285H179Z" />
+      </g>
+    </g>
+    <g id="f04-eye-right">
+      <path id="f04-eye-right-mask" fill="#291918" d="M342 255 263 272 261 284 265 307 282 325 310 333 335 325 354 308 360 284 356 275 366 271Z" />
+      <g id="f04-eye-right-visible" clip-path="url(#f04-eye-right-aperture)">
+        <circle id="f04-eye-right-iris-rim" cx="310" cy="287" r="32" fill="#FC7C01" />
+        <circle id="f04-eye-right-iris" cx="310" cy="287" r="26" fill="#FCC901" />
+        <path id="f04-eye-right-highlight" fill="#FCF9EC" d="M288 287H295V294H288Z" />
+      </g>
+    </g>
+    <g id="f04-pupil-left" clip-path="url(#f04-eye-left-aperture)">
+      <circle id="f04-pupil-left-shape" cx="188" cy="287" r="7" fill="#070707" />
+    </g>
+    <g id="f04-pupil-right" clip-path="url(#f04-eye-right-aperture)">
+      <circle id="f04-pupil-right-shape" cx="297" cy="296" r="7" fill="#070707" />
+    </g>
+    <g id="f04-brow-ridge-left">
+      <path id="f04-brow-ridge-left-underside" fill="#291918" d="M145 265 169 249 248 268 250 284 241 276 161 264 151 278Z" />
+      <path id="f04-brow-ridge-left-top" fill="#E9D5C0" d="M153 249 173 218.051 204 222.443 241 241.911 242 248.924 171 233.025Z" />
+      <path id="f04-brow-ridge-left-front" fill="#FCF9EC" d="M153 249 171 233.025 242 248.924 248 268 169 249 145 265Z" />
+    </g>
+    <g id="f04-brow-ridge-right">
+      <path id="f04-brow-ridge-right-underside" fill="#291918" d="M366 271 342 255 263 272 261 284 270 288 350 277 360 278Z" />
+      <path id="f04-brow-ridge-right-top" fill="#E9D5C0" d="M358 255 338 223.949 307 227.557 270 246.089 269 253.076 340 238.975Z" />
+      <path id="f04-brow-ridge-right-front" fill="#FCF9EC" d="M358 255 340 238.975 269 253.076 263 272 342 255 366 271Z" />
+    </g>
+    <g id="f04-nose">
+      <path id="f04-nose-shape" fill="#070707" d="M243 340H269L267 348 260 355H252L245 348Z" />
+    </g>
+    <g id="f04-mouth">
+      <path id="f04-mouth-stem" fill="#070707" d="M254.5 352H257.5V382H254.5Z" />
+      <path id="f04-mouth-smile" fill="#070707" d="M234 378H278V382H234Z" />
+    </g>
+  </g>
+  <g id="animation-frame-05" opacity="0">
+    <animate attributeName="opacity" values="0;0;0;0;1;0;0" keyTimes="0;0.06;0.2;0.28;0.6;0.7;1" dur="2s" begin="0s" repeatCount="indefinite" calcMode="discrete" />
+    <defs>
+      <clipPath id="f05-eye-left-aperture" clipPathUnits="userSpaceOnUse">
+        <polygon points="161,275 241,285 241,317 161,317" />
+      </clipPath>
+      <clipPath id="f05-eye-right-aperture" clipPathUnits="userSpaceOnUse">
+        <polygon points="270,285 350,275 350,317 270,317" />
+      </clipPath>
+    </defs>
+    <g id="f05-ears">
+      <g id="f05-ear-left">
+        <path id="f05-ear-left-outline" fill="#291918" d="M17 103 40 96 222 211 181 273 130 305 84 268 39 184 13 123Z" />
+        <path id="f05-ear-left-interior" fill="#5C4D4C" d="M30 113 42 110 201 212 132 285 95 255 53 177Z" />
+        <path id="f05-ear-left-inner-fold" fill="#291918" d="M58 142 154 205 143 250 132 274 111 229Z" />
+      </g>
+      <g id="f05-ear-right">
+        <path id="f05-ear-right-outline" fill="#291918" d="M495 103 472 96 290 211 331 273 382 305 428 268 473 184 499 123Z" />
+        <path id="f05-ear-right-interior" fill="#5C4D4C" d="M482 113 470 110 311 212 380 285 417 255 459 177Z" />
+        <path id="f05-ear-right-inner-fold" fill="#291918" d="M454 142 358 205 369 250 380 274 401 229Z" />
+      </g>
+    </g>
+    <g id="f05-head">
+      <path id="f05-head-outline" fill="#291918" d="M115 162 216 213 235 209 231 185 252 204 260 204 281 185 277 209 296 213 397 162 377 232 396 274 383 297 398 315 383 319 405 337 377 343 365 377 344 365 291 402 271 414 241 414 221 402 168 365 147 377 135 343 107 337 129 319 114 315 129 297 116 274 135 232Z" />
+      <path id="f05-head-fur" fill="#E9D5C0" d="M128 178 214 222 243 215 242 205 250 213 262 213 270 205 269 215 298 222 384 178 368 232 386 273 374 298 383 311 369 316 386 332 371 335 361 363 344 353 285 394 267 406 245 406 227 394 168 353 151 363 141 335 126 332 143 316 129 311 138 298 126 273 144 232Z" />
+      <path id="f05-ear-left-fur" fill="#FCF9EC" d="M128 178 207 220 173 245 145 275 144 232Z" />
+      <path id="f05-ear-right-fur" fill="#FCF9EC" d="M384 178 305 220 339 245 367 275 368 232Z" />
+      <path id="f05-ear-left-fur-tuft-upper" fill="#E9D5C0" d="M136 205 122 200 143 227Z" />
+      <path id="f05-ear-left-fur-tuft-lower" fill="#E9D5C0" d="M144 236 129 232 145 259Z" />
+      <path id="f05-ear-right-fur-tuft-upper" fill="#E9D5C0" d="M376 205 390 200 369 227Z" />
+      <path id="f05-ear-right-fur-tuft-lower" fill="#E9D5C0" d="M368 236 383 232 367 259Z" />
+      <path id="f05-muzzle" fill="#FCF9EC" d="M174 325 199 334 231 345 245 358 256 363 267 358 281 345 313 334 338 325 311 363 276 397 256 405 236 397 201 363Z" />
+      <path id="f05-cheek-left-patch" fill="#5C4D4C" d="M157 299 179 309 180 324 161 332 151 327 152 311Z" />
+      <path id="f05-cheek-right-patch" fill="#5C4D4C" d="M355 299 333 309 332 324 351 332 361 327 360 311Z" />
+    </g>
+    <g id="f05-eye-left">
+      <path id="f05-eye-left-mask" fill="#291918" d="M169 253 248 273 250 284 246 307 229 325 201 333 176 325 157 308 151 284 155 275 145 269Z" />
+      <g id="f05-eye-left-visible" clip-path="url(#f05-eye-left-aperture)">
+        <circle id="f05-eye-left-iris-rim" cx="201" cy="287" r="32" fill="#FC7C01" />
+        <circle id="f05-eye-left-iris" cx="201" cy="287" r="26" fill="#FCC901" />
+        <path id="f05-eye-left-highlight" fill="#FCF9EC" d="M192 279H199V286H192Z" />
+      </g>
+    </g>
+    <g id="f05-eye-right">
+      <path id="f05-eye-right-mask" fill="#291918" d="M342 253 263 273 261 284 265 307 282 325 310 333 335 325 354 308 360 284 356 275 366 269Z" />
+      <g id="f05-eye-right-visible" clip-path="url(#f05-eye-right-aperture)">
+        <circle id="f05-eye-right-iris-rim" cx="310" cy="287" r="32" fill="#FC7C01" />
+        <circle id="f05-eye-right-iris" cx="310" cy="287" r="26" fill="#FCC901" />
+        <path id="f05-eye-right-highlight" fill="#FCF9EC" d="M301 279H308V286H301Z" />
+      </g>
+    </g>
+    <g id="f05-pupil-left" clip-path="url(#f05-eye-left-aperture)">
+      <circle id="f05-pupil-left-shape" cx="201" cy="288" r="7" fill="#070707" />
+    </g>
+    <g id="f05-pupil-right" clip-path="url(#f05-eye-right-aperture)">
+      <circle id="f05-pupil-right-shape" cx="310" cy="288" r="7" fill="#070707" />
+    </g>
+    <g id="f05-brow-ridge-left">
+      <path id="f05-brow-ridge-left-underside" fill="#291918" d="M145 269 169 253 248 273 250 284 241 285 161 275 151 278Z" />
+      <path id="f05-brow-ridge-left-top" fill="#E9D5C0" d="M153 253 173 222.101 204 226.886 241 246.823 242 253.848 171 237.051Z" />
+      <path id="f05-brow-ridge-left-front" fill="#FCF9EC" d="M153 253 171 237.051 242 253.848 248 273 169 253 145 269Z" />
+    </g>
+    <g id="f05-brow-ridge-right">
+      <path id="f05-brow-ridge-right-underside" fill="#291918" d="M366 269 342 253 263 273 261 284 270 285 350 275 360 278Z" />
+      <path id="f05-brow-ridge-right-top" fill="#E9D5C0" d="M358 253 338 222.101 307 226.886 270 246.823 269 253.848 340 237.051Z" />
+      <path id="f05-brow-ridge-right-front" fill="#FCF9EC" d="M358 253 340 237.051 269 253.848 263 273 342 253 366 269Z" />
+    </g>
+    <g id="f05-nose">
+      <path id="f05-nose-shape" fill="#070707" d="M243 340H269L267 348 260 355H252L245 348Z" />
+    </g>
+    <g id="f05-mouth">
+      <path id="f05-mouth-stem" fill="#070707" d="M254.5 352H257.5V382H254.5Z" />
+      <path id="f05-mouth-smile" fill="#070707" d="M234 378H278V382H234Z" />
+    </g>
+  </g>
+  <g id="animation-frame-06" opacity="0">
+    <animate attributeName="opacity" values="0;0;0;0;0;1;0" keyTimes="0;0.06;0.2;0.28;0.6;0.7;1" dur="2s" begin="0s" repeatCount="indefinite" calcMode="discrete" />
+    <defs>
+      <clipPath id="f06-eye-left-aperture" clipPathUnits="userSpaceOnUse">
+        <polygon points="161,273 241,283 241,319 161,319" />
+      </clipPath>
+      <clipPath id="f06-eye-right-aperture" clipPathUnits="userSpaceOnUse">
+        <polygon points="270,283 350,273 350,319 270,319" />
+      </clipPath>
+    </defs>
+    <g id="f06-ears">
+      <g id="f06-ear-left">
+        <path id="f06-ear-left-outline" fill="#291918" d="M17 103 40 96 222 211 181 273 130 305 84 268 39 184 13 123Z" />
+        <path id="f06-ear-left-interior" fill="#5C4D4C" d="M30 113 42 110 201 212 132 285 95 255 53 177Z" />
+        <path id="f06-ear-left-inner-fold" fill="#291918" d="M58 142 154 205 143 250 132 274 111 229Z" />
+      </g>
+      <g id="f06-ear-right">
+        <path id="f06-ear-right-outline" fill="#291918" d="M495 103 472 96 290 211 331 273 382 305 428 268 473 184 499 123Z" />
+        <path id="f06-ear-right-interior" fill="#5C4D4C" d="M482 113 470 110 311 212 380 285 417 255 459 177Z" />
+        <path id="f06-ear-right-inner-fold" fill="#291918" d="M454 142 358 205 369 250 380 274 401 229Z" />
+      </g>
+    </g>
+    <g id="f06-head">
+      <path id="f06-head-outline" fill="#291918" d="M115 162 216 213 235 209 231 185 252 204 260 204 281 185 277 209 296 213 397 162 377 232 396 274 383 297 398 315 383 319 405 337 377 343 365 377 344 365 291 402 271 414 241 414 221 402 168 365 147 377 135 343 107 337 129 319 114 315 129 297 116 274 135 232Z" />
+      <path id="f06-head-fur" fill="#E9D5C0" d="M128 178 214 222 243 215 242 205 250 213 262 213 270 205 269 215 298 222 384 178 368 232 386 273 374 298 383 311 369 316 386 332 371 335 361 363 344 353 285 394 267 406 245 406 227 394 168 353 151 363 141 335 126 332 143 316 129 311 138 298 126 273 144 232Z" />
+      <path id="f06-ear-left-fur" fill="#FCF9EC" d="M128 178 207 220 173 245 145 275 144 232Z" />
+      <path id="f06-ear-right-fur" fill="#FCF9EC" d="M384 178 305 220 339 245 367 275 368 232Z" />
+      <path id="f06-ear-left-fur-tuft-upper" fill="#E9D5C0" d="M136 205 122 200 143 227Z" />
+      <path id="f06-ear-left-fur-tuft-lower" fill="#E9D5C0" d="M144 236 129 232 145 259Z" />
+      <path id="f06-ear-right-fur-tuft-upper" fill="#E9D5C0" d="M376 205 390 200 369 227Z" />
+      <path id="f06-ear-right-fur-tuft-lower" fill="#E9D5C0" d="M368 236 383 232 367 259Z" />
+      <path id="f06-muzzle" fill="#FCF9EC" d="M174 325 199 334 231 345 245 358 256 363 267 358 281 345 313 334 338 325 311 363 276 397 256 405 236 397 201 363Z" />
+      <path id="f06-cheek-left-patch" fill="#5C4D4C" d="M157 299 179 309 180 324 161 332 151 327 152 311Z" />
+      <path id="f06-cheek-right-patch" fill="#5C4D4C" d="M355 299 333 309 332 324 351 332 361 327 360 311Z" />
+    </g>
+    <g id="f06-eye-left">
+      <path id="f06-eye-left-mask" fill="#291918" d="M169 253 248 271 250 284 246 307 229 325 201 333 176 325 157 308 151 284 155 275 145 269Z" />
+      <g id="f06-eye-left-visible" clip-path="url(#f06-eye-left-aperture)">
+        <circle id="f06-eye-left-iris-rim" cx="201" cy="287" r="32" fill="#FC7C01" />
+        <circle id="f06-eye-left-iris" cx="201" cy="287" r="26" fill="#FCC901" />
+        <path id="f06-eye-left-highlight" fill="#FCF9EC" d="M192 278H199V285H192Z" />
+      </g>
+    </g>
+    <g id="f06-eye-right">
+      <path id="f06-eye-right-mask" fill="#291918" d="M342 253 263 271 261 284 265 307 282 325 310 333 335 325 354 308 360 284 356 275 366 269Z" />
+      <g id="f06-eye-right-visible" clip-path="url(#f06-eye-right-aperture)">
+        <circle id="f06-eye-right-iris-rim" cx="310" cy="287" r="32" fill="#FC7C01" />
+        <circle id="f06-eye-right-iris" cx="310" cy="287" r="26" fill="#FCC901" />
+        <path id="f06-eye-right-highlight" fill="#FCF9EC" d="M301 278H308V285H301Z" />
+      </g>
+    </g>
+    <g id="f06-pupil-left" clip-path="url(#f06-eye-left-aperture)">
+      <circle id="f06-pupil-left-shape" cx="201" cy="287" r="7" fill="#070707" />
+    </g>
+    <g id="f06-pupil-right" clip-path="url(#f06-eye-right-aperture)">
+      <circle id="f06-pupil-right-shape" cx="310" cy="287" r="7" fill="#070707" />
+    </g>
+    <g id="f06-brow-ridge-left">
+      <path id="f06-brow-ridge-left-underside" fill="#291918" d="M145 269 169 253 248 271 250 284 241 283 161 273 151 278Z" />
+      <path id="f06-brow-ridge-left-top" fill="#E9D5C0" d="M153 253 173 222 204 226 241 245 242 252 171 237Z" />
+      <path id="f06-brow-ridge-left-front" fill="#FCF9EC" d="M153 253 171 237 242 252 248 271 169 253 145 269Z" />
+    </g>
+    <g id="f06-brow-ridge-right">
+      <path id="f06-brow-ridge-right-underside" fill="#291918" d="M366 269 342 253 263 271 261 284 270 283 350 273 360 278Z" />
+      <path id="f06-brow-ridge-right-top" fill="#E9D5C0" d="M358 253 338 222 307 226 270 245 269 252 340 237Z" />
+      <path id="f06-brow-ridge-right-front" fill="#FCF9EC" d="M358 253 340 237 269 252 263 271 342 253 366 269Z" />
+    </g>
+    <g id="f06-nose">
+      <path id="f06-nose-shape" fill="#070707" d="M243 340H269L267 348 260 355H252L245 348Z" />
+    </g>
+    <g id="f06-mouth">
+      <path id="f06-mouth-stem" fill="#070707" d="M254.5 352H257.5V382H254.5Z" />
+      <path id="f06-mouth-smile" fill="#070707" d="M234 378H278V382H234Z" />
+    </g>
+  </g>
+</svg>

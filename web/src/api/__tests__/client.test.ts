@@ -146,7 +146,7 @@ describe("post", () => {
 
         const call = mockFetch.mock.calls[0]!;
         expect(call[1].method).toBe("POST");
-        expect(call[1].headers["Content-Type"]).toBe("application/json");
+        expect(new Headers(call[1].headers).get("Content-Type")).toBe("application/json");
         expect(call[1].body).toBe(JSON.stringify({ name: "test" }));
     });
 
@@ -156,7 +156,7 @@ describe("post", () => {
         await post("/api/v1/test");
 
         const call = mockFetch.mock.calls[0]!;
-        expect(call[1].headers["Content-Type"]).toBeUndefined();
+        expect(new Headers(call[1].headers).get("Content-Type")).toBeNull();
     });
 });
 
@@ -171,7 +171,7 @@ describe("del", () => {
         });
 
         const result = await del("/api/v1/test/1");
-        expect(result).toBeNull();
+        expect(result).toBeUndefined();
         expect(mockFetch).toHaveBeenCalledWith("/api/v1/test/1", expect.any(Object));
     });
 });
@@ -205,3 +205,9 @@ describe("ApiClientError", () => {
         expect(err.message).toBe("Test error");
     });
 });
+
+    it("keeps structured field errors alongside the readable API message", async () => {
+        const fields = [{ field: "llm.provider", message: "Unknown provider" }];
+        mockFetch.mockResolvedValueOnce({ status: 400, ok: false, json: async () => ({ error: "VALIDATION_FAILED", message: "Configuration is invalid", request_id: "validation-id", fields }) });
+        await expect(post("/api/v1/config", {})).rejects.toMatchObject({ message: "Configuration is invalid", requestId: "validation-id", fields });
+    });

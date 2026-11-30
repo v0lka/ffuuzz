@@ -235,12 +235,21 @@ func TestNewCertStore_DiskPersistence(t *testing.T) {
 	}
 }
 
-func TestAtomicWrite(t *testing.T) {
+func TestWriteCertFile(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/test.txt"
 	data := []byte("test data")
-	if err := atomicWrite(zerolog.Nop(), path, data, 0644); err != nil {
-		t.Fatalf("atomicWrite: %v", err)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := writeCertFile(root, filepath.Base(path), data, 0644, true); err != nil {
+		t.Fatalf("writeCertFile: %v", err)
 	}
 	// Verify file contents
 	got, err := os.ReadFile(path)
@@ -252,11 +261,20 @@ func TestAtomicWrite(t *testing.T) {
 	}
 }
 
-func TestAtomicWrite_Permissions(t *testing.T) {
+func TestWriteCertFile_Permissions(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/secret.key"
-	if err := atomicWrite(zerolog.Nop(), path, []byte("secret"), 0600); err != nil {
-		t.Fatalf("atomicWrite: %v", err)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := writeCertFile(root, filepath.Base(path), []byte("secret"), 0600, true); err != nil {
+		t.Fatalf("writeCertFile: %v", err)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -268,14 +286,23 @@ func TestAtomicWrite_Permissions(t *testing.T) {
 	}
 }
 
-func TestAtomicWrite_Overwrite(t *testing.T) {
+func TestWriteCertFile_Overwrite(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/overwrite.txt"
-	if err := atomicWrite(zerolog.Nop(), path, []byte("first"), 0644); err != nil {
-		t.Fatalf("first atomicWrite: %v", err)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := atomicWrite(zerolog.Nop(), path, []byte("second"), 0644); err != nil {
-		t.Fatalf("second atomicWrite: %v", err)
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := writeCertFile(root, filepath.Base(path), []byte("first"), 0644, true); err != nil {
+		t.Fatalf("first writeCertFile: %v", err)
+	}
+	if err := writeCertFile(root, filepath.Base(path), []byte("second"), 0644, true); err != nil {
+		t.Fatalf("second writeCertFile: %v", err)
 	}
 	got, _ := os.ReadFile(path)
 	if string(got) != "second" {
@@ -302,15 +329,10 @@ func TestGetCertFor_DiskMode(t *testing.T) {
 		t.Error("expected certificate")
 	}
 
-	// Verify cert and key files were written to disk
-	certPath := filepath.Join(dir, "disk.example.com.pem")
-	keyPath := filepath.Join(dir, "disk.example.com.key")
-	if _, err := os.Stat(certPath); err != nil {
-		t.Errorf("cert file not found: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "leaf")); !os.IsNotExist(err) {
+		t.Fatal("leaf persisted", err)
 	}
-	if _, err := os.Stat(keyPath); err != nil {
-		t.Errorf("key file not found: %v", err)
-	}
+
 }
 
 func TestGetCertFor_CertChainValid(t *testing.T) {
@@ -460,47 +482,18 @@ func TestGetCertFor_CacheEviction(t *testing.T) {
 	}
 }
 
-func TestGetCertFor_DiskMode_WritesCertAndKey(t *testing.T) {
+func TestDiskModeKeepsRootPrivate(t *testing.T) {
 	dir := t.TempDir()
-	cfg := config.CertCacheConfig{
-		MaxEntries: 50,
-		CertDir:    dir,
+	cs := newDiskCertStore(t, dir)
+	if _, err := cs.GetCertFor("fixture.invalid"); err != nil {
+		t.Fatal(err)
 	}
-	cs, err := NewCertStore(cfg, config.TLSConfig{}, zerolog.Nop())
-	if err != nil {
-		t.Fatalf("NewCertStore: %v", err)
+	info, err := os.Stat(filepath.Join(dir, "ca.key"))
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("root key permissions", err)
 	}
-
-	_, err = cs.GetCertFor("writetest.example.com")
-	if err != nil {
-		t.Fatalf("GetCertFor: %v", err)
-	}
-
-	// Verify both cert and key files exist
-	certFile := filepath.Join(dir, "writetest.example.com.pem")
-	keyFile := filepath.Join(dir, "writetest.example.com.key")
-
-	certData, err := os.ReadFile(certFile)
-	if err != nil {
-		t.Fatalf("read cert: %v", err)
-	}
-	if len(certData) == 0 {
-		t.Error("cert file is empty")
-	}
-
-	keyData, err := os.ReadFile(keyFile)
-	if err != nil {
-		t.Fatalf("read key: %v", err)
-	}
-	if len(keyData) == 0 {
-		t.Error("key file is empty")
-	}
-
-	// Key file should have restricted permissions
-	info, _ := os.Stat(keyFile)
-	perm := info.Mode().Perm()
-	if perm != 0600 {
-		t.Errorf("key permissions = %o, want 0600", perm)
+	if _, err := os.Stat(filepath.Join(dir, "leaf")); !os.IsNotExist(err) {
+		t.Fatal("leaf persisted", err)
 	}
 }
 
@@ -561,8 +554,17 @@ func TestLoadOrCreateRoot_UnreadableCertFile(t *testing.T) {
 	}
 }
 
-func TestAtomicWrite_BadParentDir(t *testing.T) {
-	err := atomicWrite(zerolog.Nop(), "/dev/null/cannot/write/here.txt", []byte("data"), 0644)
+func TestWriteCertFile_BadParentDir(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	err = writeCertFile(root, "missing/here.txt", []byte("data"), 0644, true)
 	if err == nil {
 		t.Fatal("expected error writing to non-existent directory")
 	}
@@ -587,13 +589,13 @@ func TestGenerateLeaf_DiskMode_MultipleCerts(t *testing.T) {
 		}
 	}
 
-	// Verify all cert files exist
-	for _, h := range hosts {
-		certFile := filepath.Join(dir, h+".pem")
-		if _, err := os.Stat(certFile); err != nil {
-			t.Errorf("cert file for %s not found: %v", h, err)
-		}
+	if cs.cache.Len() != len(hosts) {
+		t.Fatal("leaf cache missing certificates")
 	}
+	if _, err := os.Stat(filepath.Join(dir, "leaf")); !os.IsNotExist(err) {
+		t.Fatal("leaf persisted", err)
+	}
+
 }
 
 func TestGenerateLeaf_DiskWriteError(t *testing.T) {
@@ -607,11 +609,11 @@ func TestGenerateLeaf_DiskWriteError(t *testing.T) {
 		t.Fatalf("NewCertStore: %v", err)
 	}
 
-	// Make the directory read-only so atomicWrite will fail for leaf certs
+	// Cached root signing must not require another directory write.
 	_ = os.Chmod(dir, 0555)
 	defer func() { _ = os.Chmod(dir, 0755) }() // restore for cleanup
 
-	// GetCertFor should still succeed (disk write failure is non-fatal)
+	// Leaf generation is independent of directory write permissions.
 	cert, err := cs.GetCertFor("diskfail.example.com")
 	if err != nil {
 		t.Fatalf("GetCertFor should succeed even with disk errors: %v", err)

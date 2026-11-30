@@ -1,111 +1,237 @@
+import { Disc3, Rocket, AlertTriangle, FlaskConical, ArrowRight } from "lucide-react";
 import { Link } from "react-router-dom";
-import {
-    Disc3,
-    Rocket,
-    AlertTriangle,
-    FlaskConical,
-} from "lucide-react";
-import { useHealth, useRecordings, useCampaigns, useFindings } from "@/hooks/queries";
+import { useHealth, useDashboardSummary, useCampaigns, useFindings } from "@/hooks/queries";
 import { StatsCard } from "@/components/StatsCard";
-import { CampaignStatusBadge } from "@/components/StatusBadge";
-import { TimeAgo } from "@/components/TimeAgo";
+import { CampaignTable } from "@/components/CampaignTable";
 import { LoadingSpinner } from "@/components/LoadingSpinner";
 import { FindingsTable } from "@/components/FindingsTable";
+import { DashboardVisualization } from "@/components/DashboardVisualization";
+import { ActionError } from "@/components/ActionError";
+import { TrafficWelcome } from "@/components/TrafficWelcome";
+import { TrafficActivityLinks } from "@/components/TrafficActivity";
+import { useTrafficActivity } from "@/hooks/trafficActivity";
 
 export default function DashboardPage() {
     const health = useHealth();
-    const recordings = useRecordings({ limit: 10000 });
+    const summary = useDashboardSummary();
     const activeCampaigns = useCampaigns({ status: "RUNNING", limit: 10 });
-    const allCampaigns = useCampaigns({ limit: 10000 });
     const recentFindings = useFindings({ limit: 10 });
+    const traffic = useTrafficActivity();
+    const ready = health.data?.status === "ok" && !health.error && !summary.error;
+    const hasTraffic = ready && (summary.data?.recordings ?? 0) > 0;
 
     if (health.isLoading) return <LoadingSpinner />;
 
     return (
-        <div className="space-y-6">
-            <h1 className="text-2xl font-bold">Dashboard</h1>
+        <div className="min-w-0 w-full space-y-6">
+            <header className="ff-page-header">
+                <div className="min-w-0">
+                    <p className="ff-page-eyebrow">WORKSPACE / HTTP</p>
+                    <h1 className="text-2xl font-bold">Overview</h1>
+                    <p className="ff-page-intro">
+                        Review current activity, investigate findings or collect traffic for the next campaign.
+                    </p>
+                </div>
+                <Link to="/recordings" className="btn btn-primary btn-sm">
+                    Open traffic
+                    <ArrowRight size={16} aria-hidden="true" />
+                </Link>
+            </header>
+            <TrafficActivityLinks data={traffic.data} stale={traffic.isError} />
+            {ready && summary.data?.recordings === 0 && traffic.isSuccess && !traffic.data?.length && (
+                <TrafficWelcome />
+            )}
+            {hasTraffic && (
+                <section className="ff-saved-traffic">
+                    <p>
+                        <strong>{summary.data!.recordings.toLocaleString()} saved recordings</strong>
+                        <span className="block text-sm opacity-75">
+                            Choose recordings to use as inputs for a campaign.
+                        </span>
+                    </p>
+                    <Link to="/campaigns/new" className="btn btn-primary btn-sm">
+                        Choose traffic for a campaign
+                        <ArrowRight size={16} aria-hidden="true" />
+                    </Link>
+                </section>
+            )}
 
-            {/* Summary cards */}
-            <div className="stats stats-vertical sm:stats-horizontal shadow w-full">
-                <StatsCard
-                    icon={<Disc3 size={24} />}
-                    label="Recordings"
-                    value={recordings.data?.length ?? 0}
-                />
-                <StatsCard
-                    icon={<Rocket size={24} />}
-                    label="Active Campaigns"
-                    value={activeCampaigns.data?.length ?? 0}
-                />
-                <StatsCard
-                    icon={<FlaskConical size={24} />}
-                    label="Total Campaigns"
-                    value={allCampaigns.data?.length ?? 0}
-                />
-                <StatsCard
-                    icon={<AlertTriangle size={24} />}
-                    label="Recent Findings"
-                    value={recentFindings.data?.length ?? 0}
-                />
-            </div>
+            {/* Health failures remain distinct from the independently loaded dashboard data. */}
+            {health.error && (
+                <div className="space-y-2">
+                    <ActionError error={health.error} action="Could not read service health" />
+                    <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        disabled={health.isFetching}
+                        onClick={() => {
+                            void health.refetch();
+                        }}
+                    >
+                        Retry service health
+                    </button>
+                </div>
+            )}
 
-            {/* Active campaigns */}
-            <div>
-                <h2 className="text-lg font-semibold mb-3">Active Campaigns</h2>
-                {activeCampaigns.data && activeCampaigns.data.length > 0 ? (
-                    <div className="overflow-x-auto">
-                        <table className="table table-sm">
-                            <thead>
-                                <tr>
-                                    <th>Name</th>
-                                    <th>Status</th>
-                                    <th>Tests</th>
-                                    <th>Findings</th>
-                                    <th>Started</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {activeCampaigns.data.map((c) => (
-                                    <tr key={c.id} className="hover">
-                                        <td>
-                                            <Link
-                                                to={`/campaigns/${c.id}`}
-                                                className="link link-primary"
-                                            >
-                                                {c.name}
-                                            </Link>
-                                        </td>
-                                        <td>
-                                            <CampaignStatusBadge status={c.status} />
-                                        </td>
-                                        <td>{c.progress?.tests_done ?? 0}</td>
-                                        <td>{c.progress?.findings_total ?? 0}</td>
-                                        <td>
-                                            {c.started_at ? (
-                                                <TimeAgo date={c.started_at} />
-                                            ) : (
-                                                "-"
-                                            )}
-                                        </td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
+            {/* These aggregates retain their HTTP scope; native gRPC stays separate. */}
+            <section aria-label="HTTP summary" className="space-y-3">
+                <h2 className="text-sm font-semibold">HTTP totals</h2>
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 [&_.stat]:min-w-0 [&_.stat]:p-4 [&_.stat-title]:whitespace-normal [&_.stat-value]:text-2xl [&_.stat-value]:whitespace-normal [&_.stat-value]:break-all">
+                    <StatsCard icon={<Disc3 size={24} />} label="Recordings" value={summary.data?.recordings ?? "—"} />
+                    <StatsCard
+                        icon={<Rocket size={24} />}
+                        label="Active Campaigns"
+                        value={summary.data?.active_campaigns ?? "—"}
+                    />
+                    <StatsCard
+                        icon={<FlaskConical size={24} />}
+                        label="Total Campaigns"
+                        value={summary.data?.campaigns ?? "—"}
+                    />
+                    <StatsCard
+                        icon={<AlertTriangle size={24} />}
+                        label="Total Findings"
+                        value={summary.data?.findings ?? "—"}
+                    />
+                </div>
+
+                {/* Precomputed totals expose their freshness independently of live run charts. */}
+                {summary.data?.source === "materialized_view" && (
+                    <p role="status" className="text-xs opacity-70">
+                        Totals are a precomputed snapshot.{" "}
+                        {summary.data.as_of && Number.isFinite(Date.parse(summary.data.as_of)) ? (
+                            <>
+                                Updated:{" "}
+                                <time dateTime={summary.data.as_of}>
+                                    {new Date(summary.data.as_of).toLocaleString()}
+                                </time>
+                                .
+                            </>
+                        ) : (
+                            "Snapshot update time unavailable."
+                        )}
+                    </p>
+                )}
+
+                {/* Refresh errors retain cached totals and identify their stale state. */}
+                {summary.error && (
+                    <div className="space-y-2">
+                        <ActionError
+                            error={summary.error}
+                            action={
+                                summary.data
+                                    ? "Could not refresh totals; showing the last available totals"
+                                    : "Could not load totals"
+                            }
+                        />
+                        <button
+                            type="button"
+                            className="btn btn-outline btn-sm"
+                            disabled={summary.isFetching}
+                            onClick={() => {
+                                void summary.refetch();
+                            }}
+                        >
+                            Retry totals
+                        </button>
                     </div>
-                ) : (
-                    <p className="text-sm opacity-60">No active campaigns</p>
                 )}
+            </section>
+
+            <div className="grid min-w-0 gap-5 2xl:grid-cols-2">
+                <section aria-label="Active HTTP campaigns" className="ff-overview-panel">
+                    <div className="ff-panel-heading">
+                        <div>
+                            <h2 className="text-lg font-semibold">Active Campaigns</h2>
+                            <p className="text-xs opacity-70 mt-1">Up to 10 running HTTP campaigns.</p>
+                        </div>
+                        <Link to="/campaigns" className="link link-primary text-xs">
+                            All campaigns
+                        </Link>
+                    </div>
+                    {/* An unread list is not an empty list; cached rows remain visible on failure. */}
+                    {activeCampaigns.isLoading && (
+                        <p role="status" className="text-sm">
+                            Loading active campaigns…
+                        </p>
+                    )}
+                    {activeCampaigns.error && (
+                        <div className="space-y-2">
+                            <ActionError
+                                error={activeCampaigns.error}
+                                action={
+                                    activeCampaigns.data
+                                        ? "Could not refresh active campaigns; showing the last available active campaigns"
+                                        : "Could not load active campaigns"
+                                }
+                            />
+                            <button
+                                type="button"
+                                className="btn btn-outline btn-sm"
+                                disabled={activeCampaigns.isFetching}
+                                onClick={() => {
+                                    void activeCampaigns.refetch();
+                                }}
+                            >
+                                Retry active campaigns
+                            </button>
+                        </div>
+                    )}
+                    {activeCampaigns.data && activeCampaigns.data.length > 0 ? (
+                        <CampaignTable campaigns={activeCampaigns.data} timeField="started_at" />
+                    ) : !activeCampaigns.isLoading && !activeCampaigns.error && activeCampaigns.data ? (
+                        <p className="text-sm opacity-60">No active campaigns</p>
+                    ) : null}
+                </section>
+
+                <section aria-label="Recent HTTP findings" className="ff-overview-panel">
+                    <div className="ff-panel-heading">
+                        <div>
+                            <h2 className="text-lg font-semibold">Recent Findings</h2>
+                            <p className="text-xs opacity-70 mt-1">The latest 10 HTTP findings.</p>
+                        </div>
+                        <Link to="/findings" className="link link-primary text-xs">
+                            All findings
+                        </Link>
+                    </div>
+                    {recentFindings.isLoading && (
+                        <p role="status" className="text-sm">
+                            Loading recent findings…
+                        </p>
+                    )}
+                    {recentFindings.error && (
+                        <div className="space-y-2">
+                            <ActionError
+                                error={recentFindings.error}
+                                action={
+                                    recentFindings.data
+                                        ? "Could not refresh recent findings; showing the last available recent findings"
+                                        : "Could not load recent findings"
+                                }
+                            />
+                            <button
+                                type="button"
+                                className="btn btn-outline btn-sm"
+                                disabled={recentFindings.isFetching}
+                                onClick={() => {
+                                    void recentFindings.refetch();
+                                }}
+                            >
+                                Retry recent findings
+                            </button>
+                        </div>
+                    )}
+                    {recentFindings.data && recentFindings.data.length > 0 ? (
+                        <div className="min-w-0 w-full overflow-x-auto">
+                            <FindingsTable findings={recentFindings.data} from="/" />
+                        </div>
+                    ) : !recentFindings.isLoading && !recentFindings.error && recentFindings.data ? (
+                        <p className="text-sm opacity-60">No findings yet</p>
+                    ) : null}
+                </section>
             </div>
 
-            {/* Recent findings */}
-            <div>
-                <h2 className="text-lg font-semibold mb-3">Recent Findings</h2>
-                {recentFindings.data && recentFindings.data.length > 0 ? (
-                    <FindingsTable findings={recentFindings.data} from="/" />
-                ) : (
-                    <p className="text-sm opacity-60">No findings yet</p>
-                )}
-            </div>
+            <DashboardVisualization />
         </div>
     );
 }

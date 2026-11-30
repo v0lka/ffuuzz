@@ -10,5 +10,12 @@ func sanitizeDSN(dsn string) string {
 	if err != nil {
 		return "<unparseable>"
 	}
-	return u.Redacted()
+	// Keyword DSNs are opaque; URI query parameters may also carry passwords.
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return "<redacted>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
 }

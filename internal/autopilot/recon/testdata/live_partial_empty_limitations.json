@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "answer": {
+    "schema_version": 1,
+    "outcome": "partial",
+    "summary": "Selected saved metadata inspected",
+    "data": {
+      "operation_refs": [
+        "d581d20d-7321-480e-afc1-bd81c31a3205"
+      ],
+      "exchange_refs": [
+        "74885606-4871-4b77-a7fc-f052df7faf64"
+      ],
+      "setup_dependencies": [],
+      "coverage": {
+        "usable_operation_refs": [
+          "d581d20d-7321-480e-afc1-bd81c31a3205"
+        ],
+        "missing_inputs": []
+      }
+    },
+    "limitations": [],
+    "questions": []
+  }
+}

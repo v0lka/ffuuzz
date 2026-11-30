@@ -1,0 +1,24 @@
+groups:
+  - name: ffuuzz
+    rules:
+      # A valid scrape can contain an explicitly unavailable database source.
+      - alert: FFUUZZCorpusCountUnavailable
+        expr: ffuuzz_corpus_collection_success == 0
+        for: 1m
+        annotations:
+          summary: FFUUZZ cannot read the current corpus count
+      - alert: FFUUZZStorageUsageUnavailable
+        expr: ffuuzz_storage_collection_success == 0
+        for: 1m
+        annotations:
+          summary: FFUUZZ cannot read storage quota counters
+      - alert: FFUUZZStorageRowsNearlyFull
+        expr: ffuuzz_storage_rows / ffuuzz_storage_max_rows > 0.9
+        for: 5m
+        annotations:
+          summary: FFUUZZ row quota is above 90 percent
+      - alert: FFUUZZStorageBytesNearlyFull
+        expr: ffuuzz_storage_logical_bytes / ffuuzz_storage_max_logical_bytes > 0.9
+        for: 5m
+        annotations:
+          summary: FFUUZZ logical byte quota is above 90 percent

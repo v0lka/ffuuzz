@@ -1,6 +1,7 @@
 package replayer
 
 import (
+	"encoding/base64"
 	"net/http"
 	"net/url"
 	"testing"
@@ -46,7 +47,9 @@ func TestApplySubstitutions_NoVars(t *testing.T) {
 			BodyB64: "body",
 		},
 	}
-	wc.ApplySubstitutions(&ex)
+	if err := wc.ApplySubstitutions(&ex); err != nil {
+		t.Fatal(err)
+	}
 	if ex.Request.Path != "/api/test" {
 		t.Errorf("Path = %q", ex.Request.Path)
 	}
@@ -61,13 +64,15 @@ func TestApplySubstitutions_WithVars(t *testing.T) {
 		Request: model.RequestData{
 			Path:    "/api/users/{{id}}",
 			Query:   "token={{token}}",
-			BodyB64: "data-{{token}}",
+			BodyB64: base64.StdEncoding.EncodeToString([]byte("data-{{token}}")),
 			Headers: map[string][]string{
 				"Authorization": {"Bearer {{token}}"},
 			},
 		},
 	}
-	wc.ApplySubstitutions(&ex)
+	if err := wc.ApplySubstitutions(&ex); err != nil {
+		t.Fatal(err)
+	}
 
 	if ex.Request.Path != "/api/users/42" {
 		t.Errorf("Path = %q, want /api/users/42", ex.Request.Path)
@@ -75,7 +80,7 @@ func TestApplySubstitutions_WithVars(t *testing.T) {
 	if ex.Request.Query != "token=abc123" {
 		t.Errorf("Query = %q", ex.Request.Query)
 	}
-	if ex.Request.BodyB64 != "data-abc123" {
+	if ex.Request.BodyB64 != base64.StdEncoding.EncodeToString([]byte("data-abc123")) {
 		t.Errorf("BodyB64 = %q", ex.Request.BodyB64)
 	}
 	if ex.Request.Headers["Authorization"][0] != "Bearer abc123" {
@@ -92,7 +97,9 @@ func TestApplySubstitutions_NilHeaders(t *testing.T) {
 			Headers: nil,
 		},
 	}
-	wc.ApplySubstitutions(&ex)
+	if err := wc.ApplySubstitutions(&ex); err != nil {
+		t.Fatal(err)
+	}
 	if ex.Request.Path != "/y" {
 		t.Errorf("Path = %q", ex.Request.Path)
 	}
@@ -108,7 +115,9 @@ func TestExtractVariables_FromHeader(t *testing.T) {
 	rules := []ExtractionRule{
 		{Name: "token", Source: "header", Header: "X-Token", Regex: `^(.+)$`},
 	}
-	wc.ExtractVariables(resp, nil, rules)
+	if err := wc.ExtractVariables(resp, nil, rules); err != nil {
+		t.Fatal(err)
+	}
 	if wc.Variables["token"] != "abc-def-123" {
 		t.Errorf("token = %q, want abc-def-123", wc.Variables["token"])
 	}
@@ -121,7 +130,9 @@ func TestExtractVariables_FromBody(t *testing.T) {
 	rules := []ExtractionRule{
 		{Name: "user_id", Source: "body", Regex: `"id":"([^"]+)"`},
 	}
-	wc.ExtractVariables(resp, body, rules)
+	if err := wc.ExtractVariables(resp, body, rules); err != nil {
+		t.Fatal(err)
+	}
 	if wc.Variables["user_id"] != "user-42" {
 		t.Errorf("user_id = %q, want user-42", wc.Variables["user_id"])
 	}
@@ -133,7 +144,9 @@ func TestExtractVariables_NoMatch(t *testing.T) {
 	rules := []ExtractionRule{
 		{Name: "missing", Source: "body", Regex: `not-found-(\d+)`},
 	}
-	wc.ExtractVariables(resp, []byte("no match here"), rules)
+	if err := wc.ExtractVariables(resp, []byte("no match here"), rules); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := wc.Variables["missing"]; ok {
 		t.Error("expected no variable extracted")
 	}
@@ -145,7 +158,9 @@ func TestExtractVariables_InvalidRegex(t *testing.T) {
 	rules := []ExtractionRule{
 		{Name: "bad", Source: "body", Regex: `[invalid`},
 	}
-	wc.ExtractVariables(resp, []byte("anything"), rules)
+	if err := wc.ExtractVariables(resp, []byte("anything"), rules); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := wc.Variables["bad"]; ok {
 		t.Error("expected no variable for invalid regex")
 	}
@@ -157,7 +172,9 @@ func TestExtractVariables_EmptyRegex(t *testing.T) {
 	rules := []ExtractionRule{
 		{Name: "empty", Source: "body", Regex: ""},
 	}
-	wc.ExtractVariables(resp, []byte("data"), rules)
+	if err := wc.ExtractVariables(resp, []byte("data"), rules); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := wc.Variables["empty"]; ok {
 		t.Error("expected no variable for empty regex")
 	}
@@ -169,7 +186,9 @@ func TestExtractVariables_UnknownSource(t *testing.T) {
 	rules := []ExtractionRule{
 		{Name: "x", Source: "unknown", Regex: `(.+)`},
 	}
-	wc.ExtractVariables(resp, []byte("data"), rules)
+	if err := wc.ExtractVariables(resp, []byte("data"), rules); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := wc.Variables["x"]; ok {
 		t.Error("expected no variable for unknown source")
 	}

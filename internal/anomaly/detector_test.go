@@ -3,7 +3,9 @@ package anomaly
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"os"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -24,10 +26,11 @@ func makeExchange(method, path string) model.Exchange {
 
 func makeResult(statusCode int, durationMs int64, err error, body []byte) replayer.ExchangeResult {
 	return replayer.ExchangeResult{
-		StatusCode: statusCode,
-		DurationMs: durationMs,
-		Err:        err,
-		RespBody:   body,
+		StatusCode:  statusCode,
+		DurationMs:  durationMs,
+		Err:         err,
+		RespBody:    body,
+		RequestSent: true, FailurePhase: replayer.PhaseResponseHeaders, TimeoutMs: 3000,
 	}
 }
 
@@ -57,7 +60,7 @@ func TestTimeoutDetector_DeadlineExceeded(t *testing.T) {
 func TestTimeoutDetector_NetTimeout(t *testing.T) {
 	d := &TimeoutDetector{}
 	ex := makeExchange("POST", "/api/submit")
-	netErr := &net.DNSError{IsTimeout: true}
+	netErr := fmt.Errorf("wrapped: %w", &net.OpError{Op: "read", Err: os.ErrDeadlineExceeded})
 	result := makeResult(0, 5000, netErr, nil)
 	hits := d.Detect(ex, result, nil, model.AnomalyConfig{})
 	if len(hits) != 1 {
@@ -70,8 +73,8 @@ func TestTimeoutDetector_TimeoutString(t *testing.T) {
 	ex := makeExchange("GET", "/slow")
 	result := makeResult(0, 5000, errors.New("connection timeout exceeded"), nil)
 	hits := d.Detect(ex, result, nil, model.AnomalyConfig{})
-	if len(hits) != 1 {
-		t.Fatalf("expected 1 hit for 'timeout' string error, got %d", len(hits))
+	if len(hits) != 0 {
+		t.Fatalf("plain timeout text is not evidence, got %d hits", len(hits))
 	}
 }
 
@@ -80,8 +83,8 @@ func TestTimeoutDetector_DeadlineString(t *testing.T) {
 	ex := makeExchange("GET", "/slow")
 	result := makeResult(0, 5000, errors.New("deadline hit"), nil)
 	hits := d.Detect(ex, result, nil, model.AnomalyConfig{})
-	if len(hits) != 1 {
-		t.Fatalf("expected 1 hit for 'deadline' string error, got %d", len(hits))
+	if len(hits) != 0 {
+		t.Fatalf("plain deadline text is not evidence, got %d hits", len(hits))
 	}
 }
 
@@ -163,8 +166,8 @@ func TestServerErrorDetector_BaselineAlso5xx(t *testing.T) {
 	baseline := &BaselineEntry{StatusCode: 502}
 	cfg := model.AnomalyConfig{Detect5xx: true}
 	hits := d.Detect(ex, result, baseline, cfg)
-	if len(hits) != 0 {
-		t.Fatalf("expected 0 hits when baseline also 5xx, got %d", len(hits))
+	if len(hits) != 1 || hits[0].Details.BaselineStatus != 502 {
+		t.Fatalf("recorded baseline must remain advisory, got %+v", hits)
 	}
 }
 
@@ -394,8 +397,11 @@ func TestIsTimeoutError(t *testing.T) {
 		want bool
 	}{
 		{"deadline exceeded", context.DeadlineExceeded, true},
-		{"timeout string", errors.New("i/o timeout"), true},
-		{"deadline string", errors.New("context deadline"), true},
+		{"nil", nil, false},
+		{"timeout string", errors.New("i/o timeout"), false},
+		{"deadline string", errors.New("context deadline"), false},
+		{"wrapped timeout", fmt.Errorf("wrapped: %w", os.ErrDeadlineExceeded), true},
+		{"cancelled", context.Canceled, false},
 		{"not timeout", errors.New("connection refused"), false},
 	}
 	for _, tt := range tests {

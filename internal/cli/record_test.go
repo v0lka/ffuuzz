@@ -14,10 +14,8 @@ import (
 )
 
 func TestCLI_runRecord_Success(t *testing.T) {
-	// Create a temporary directory for test files
 	tmpDir := t.TempDir()
 
-	// Create a test JSONL file with sample records
 	records := []recorder.TxRecord{
 		{
 			RequestID:   "req-1",
@@ -54,7 +52,6 @@ func TestCLI_runRecord_Success(t *testing.T) {
 	}
 	_ = f.Close()
 
-	// Run the record command
 	stdout := &bytes.Buffer{}
 	stderr := &bytes.Buffer{}
 	c := New(stdout, stderr)
@@ -65,13 +62,11 @@ func TestCLI_runRecord_Success(t *testing.T) {
 		t.Errorf("expected exit code 0, got %d", exitCode)
 	}
 
-	// Verify output is valid JSON
 	var summary report.Summary
 	if err := json.Unmarshal(stdout.Bytes(), &summary); err != nil {
 		t.Errorf("output is not valid JSON: %v\nOutput: %s", err, stdout.String())
 	}
 
-	// Verify summary contains expected data
 	if summary.Total != 2 {
 		t.Errorf("expected Total=2, got %d", summary.Total)
 	}
@@ -136,7 +131,6 @@ func TestCLI_runRecord_EmptyFile(t *testing.T) {
 		t.Errorf("expected exit code 0, got %d", exitCode)
 	}
 
-	// Verify output is valid JSON with zero records
 	var summary report.Summary
 	if err := json.Unmarshal(stdout.Bytes(), &summary); err != nil {
 		t.Errorf("output is not valid JSON: %v", err)
@@ -148,8 +142,6 @@ func TestCLI_runRecord_EmptyFile(t *testing.T) {
 }
 
 func TestCLI_runRecord_DefaultInput(t *testing.T) {
-	// Test with default input file (log.jsonl in current directory)
-	// This should fail since the file doesn't exist
 	stdout := &bytes.Buffer{}
 	stderr := &bytes.Buffer{}
 	c := New(stdout, stderr)
@@ -177,7 +169,6 @@ func TestCLI_runRecord_WithWhitespaceLines(t *testing.T) {
 	tmpDir := t.TempDir()
 	jsonlFile := filepath.Join(tmpDir, "whitespace.jsonl")
 
-	// Create file with empty lines and whitespace
 	content := `
 
 {"Request":{"Method":"GET","URL":"http://example.com"},"Response":{"StatusCode":200}}
@@ -205,5 +196,19 @@ func TestCLI_runRecord_WithWhitespaceLines(t *testing.T) {
 
 	if summary.Total != 1 {
 		t.Errorf("expected Total=1 (only one non-empty line), got %d", summary.Total)
+	}
+}
+
+// Syntax and type errors may contain secrets; neither raw input nor decoder text is logged.
+func TestRecordMalformedInputDoesNotDiscloseValues(t *testing.T) {
+	for _, line := range []string{`{"url":"https://user:PRIVATE_TOKEN@example.test/reset/PRIVATE_PATH",`, `{"time":"PRIVATE_TIMESTAMP"}`} {
+		path := filepath.Join(t.TempDir(), "private.jsonl")
+		if err := os.WriteFile(path, []byte("\n"+line+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, diagnostics bytes.Buffer
+		if status := New(&out, &diagnostics).runRecord([]string{"-in", path}); status != 1 || out.Len() != 0 || strings.Contains(diagnostics.String(), "PRIVATE_") || !strings.Contains(diagnostics.String(), "line 2") {
+			t.Fatal("malformed traffic exposed data or lost its location")
+		}
 	}
 }

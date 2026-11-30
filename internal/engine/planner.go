@@ -34,6 +34,14 @@ type epStats struct {
 	findings  int64
 }
 
+// Contiguous immutable references avoid repeated string hashing in the hot UCB
+// scan. Counters themselves remain shared with the maps used by reward updates.
+type plannerEntry struct {
+	key    endpoint.Key
+	stats  *epStats
+	weight float64
+}
+
 // EndpointProgress is a read-only snapshot of one endpoint's planner state.
 // It is used by metrics/SSE consumers; equal-named fields stay in sync with
 // the worker-side reward attribution rules.
@@ -56,15 +64,16 @@ type EndpointProgress struct {
 // EndpointPlanner is safe for concurrent use; all public methods take an
 // internal mutex.
 type EndpointPlanner struct {
-	mu       sync.Mutex
-	keys     []endpoint.Key
-	stats    map[endpoint.Key]*epStats
-	sessions map[endpoint.Key][]ExchangeRef
-	weights  map[endpoint.Key]float64
-	floor    int
-	totalN   int64
-	lastKey  endpoint.Key
-	rng      *rand.Rand
+	mu         sync.Mutex
+	keys       []endpoint.Key
+	stats      map[endpoint.Key]*epStats
+	sessions   map[endpoint.Key][]ExchangeRef
+	weights    map[endpoint.Key]float64
+	floor      int
+	totalN     int64
+	rng        *rand.Rand
+	entries    []plannerEntry
+	underFloor []endpoint.Key
 }
 
 // NewEndpointPlanner constructs a planner for the given seeds. Overrides may
@@ -79,6 +88,27 @@ func NewEndpointPlanner(
 	minFloor int,
 	rngSeed int64,
 ) (*EndpointPlanner, error) {
+	return newEndpointPlanner(seeds, overrides, minFloor, rngSeed, nil)
+}
+
+// NewTargetedEndpointPlanner schedules only exact authorized exchange positions.
+// Setup entries remain available for verbatim replay without entering mutation
+// selection, even when they share a normalized endpoint with a target.
+func NewTargetedEndpointPlanner(seeds []model.RecordingSession, overrides []model.EndpointWeightOverride, minFloor int, rngSeed int64, targets []ExchangeRef) (*EndpointPlanner, error) {
+	if len(targets) == 0 {
+		return nil, model.ErrInvalidFrozenCampaignInput
+	}
+	selected := make(map[ExchangeRef]bool, len(targets))
+	for _, target := range targets {
+		if target.SessionIdx < 0 || target.SessionIdx >= len(seeds) || target.ExchangeIdx < 0 || target.ExchangeIdx >= len(seeds[target.SessionIdx].Entries) || selected[target] {
+			return nil, model.ErrInvalidFrozenCampaignInput
+		}
+		selected[target] = true
+	}
+	return newEndpointPlanner(seeds, overrides, minFloor, rngSeed, selected)
+}
+
+func newEndpointPlanner(seeds []model.RecordingSession, overrides []model.EndpointWeightOverride, minFloor int, rngSeed int64, selected map[ExchangeRef]bool) (*EndpointPlanner, error) {
 	if minFloor < 0 {
 		return nil, fmt.Errorf("minFloor must be >= 0, got %d", minFloor)
 	}
@@ -86,6 +116,9 @@ func NewEndpointPlanner(
 	sessions := make(map[endpoint.Key][]ExchangeRef)
 	for sIdx, sess := range seeds {
 		for eIdx, ex := range sess.Entries {
+			if selected != nil && !selected[ExchangeRef{SessionIdx: sIdx, ExchangeIdx: eIdx}] {
+				continue
+			}
 			k := endpoint.KeyFromExchange(ex)
 			sessions[k] = append(sessions[k], ExchangeRef{SessionIdx: sIdx, ExchangeIdx: eIdx})
 		}
@@ -120,14 +153,20 @@ func NewEndpointPlanner(
 		}
 		return keys[i].Path < keys[j].Path
 	})
+	entries := make([]plannerEntry, len(keys))
+	for i, k := range keys {
+		entries[i] = plannerEntry{k, stats[k], weights[k]}
+	}
 
 	return &EndpointPlanner{
-		keys:     keys,
-		stats:    stats,
-		sessions: sessions,
-		weights:  weights,
-		floor:    minFloor,
-		rng:      rand.New(rand.NewSource(rngSeed)),
+		keys:       keys,
+		stats:      stats,
+		sessions:   sessions,
+		weights:    weights,
+		floor:      minFloor,
+		rng:        rand.New(rand.NewSource(rngSeed)),
+		entries:    entries,
+		underFloor: make([]endpoint.Key, 0, len(keys)),
 	}, nil
 }
 
@@ -172,10 +211,10 @@ func (p *EndpointPlanner) Pick() (endpoint.Key, ExchangeRef) {
 
 	var chosen endpoint.Key
 	if p.floor > 0 {
-		under := make([]endpoint.Key, 0, len(p.keys))
-		for _, k := range p.keys {
-			if p.stats[k].n < int64(p.floor) {
-				under = append(under, k)
+		under := p.underFloor[:0]
+		for _, e := range p.entries {
+			if e.stats.n < int64(p.floor) {
+				under = append(under, e.key)
 			}
 		}
 		if len(under) > 0 {
@@ -192,7 +231,6 @@ func (p *EndpointPlanner) Pick() (endpoint.Key, ExchangeRef) {
 
 	p.stats[chosen].n++
 	p.totalN++
-	p.lastKey = chosen
 	return chosen, ref
 }
 
@@ -208,9 +246,9 @@ func (p *EndpointPlanner) argmaxUCB() endpoint.Key {
 
 	var best endpoint.Key
 	bestScore := math.Inf(-1)
-	for _, k := range p.keys {
-		s := p.stats[k]
-		w := p.weights[k]
+	for _, e := range p.entries {
+		s := e.stats
+		w := e.weight
 		var score float64
 		if s.n == 0 {
 			score = math.Inf(1)
@@ -221,7 +259,7 @@ func (p *EndpointPlanner) argmaxUCB() endpoint.Key {
 		}
 		if score > bestScore {
 			bestScore = score
-			best = k
+			best = e.key
 		}
 	}
 	return best
@@ -250,14 +288,6 @@ func (p *EndpointPlanner) RecordFinding(k endpoint.Key) {
 		s.findings++
 		s.rewardSum += 5.0
 	}
-}
-
-// LastPickedKey returns the most recent key returned by Pick. Useful when
-// the caller wants to attach the key to a SeedTask without re-deriving it.
-func (p *EndpointPlanner) LastPickedKey() endpoint.Key {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.lastKey
 }
 
 // Snapshot returns a stable copy of per-endpoint counters. The returned
