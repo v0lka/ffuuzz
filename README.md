@@ -1,7 +1,7 @@
 # FFUUZZ
 
 [![Tests](https://github.com/v0lka/ffuuzz/actions/workflows/tests.yml/badge.svg)](https://github.com/v0lka/ffuuzz/actions/workflows/tests.yml)
-![Coverage](https://img.shields.io/badge/Coverage-68.7%25-yellow)
+![Coverage](https://img.shields.io/badge/Coverage-81.3%25-brightgreen)
 
 FFUUZZ records HTTP and HTTPS traffic through a MITM proxy, replays it with mutations and detects anomalies for review.
 
