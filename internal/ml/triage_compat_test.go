@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"reflect"
 	"testing"
 
@@ -70,8 +71,29 @@ func TestTriageFrozenLegacyModelKeepsBytesDigestAndPredictions(t *testing.T) {
 		}
 		predictions = append(predictions, p)
 	}
+	expectedJSON := triageLegacyFixture(t, triageFrozenLegacyPredictions)
+	var expected []model.MLTriagePrediction
+	if err := json.Unmarshal(expectedJSON, &expected); err != nil {
+		t.Fatal(err)
+	}
+	if len(predictions) != len(expected) {
+		t.Fatal("legacy prediction count changed")
+	}
+	for i := range predictions {
+		got, want := predictions[i].Ranker.PriorityScore, expected[i].Ranker.PriorityScore
+		if got == nil || want == nil {
+			continue // The complete JSON comparison below still checks missing scores.
+		}
+		// Fused multiply-add can shift dot products by a few ULPs across CPUs.
+		tolerance := 8 * math.Abs(math.Nextafter(*want, math.Inf(1))-*want)
+		if math.IsNaN(*got) || math.IsInf(*got, 0) || math.Abs(*got-*want) > tolerance {
+			t.Fatalf("legacy ranker score %d changed: got %.17g, want %.17g", i, *got, *want)
+		}
+		// Normalize only the checked score; every other JSON byte stays exact.
+		predictions[i].Ranker.PriorityScore = want
+	}
 	actual, err := json.Marshal(predictions)
-	if err != nil || !bytes.Equal(actual, triageLegacyFixture(t, triageFrozenLegacyPredictions)) {
+	if err != nil || !bytes.Equal(actual, expectedJSON) {
 		t.Fatal("legacy scores or receipts changed", err)
 	}
 	if _, err := PredictTriage(context.Background(), m, triageTestCurrentFeatures(rows[0].Example)); !errors.Is(err, ErrTriageFeatures) {

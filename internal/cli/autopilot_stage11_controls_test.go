@@ -100,15 +100,20 @@ func TestStage11LiveTaskDeadlineExpiresInferenceQueueBeforeProviderOrTarget(t *t
 		t.Fatal("the process inference slot did not retain the queued call", err)
 	case <-time.After(30 * time.Millisecond):
 	}
+	deadlineWait := time.NewTimer(3 * time.Second)
+	defer deadlineWait.Stop()
 	select {
 	case err := <-queued:
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal("task deadline did not cancel inference queueing", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-deadlineWait.C:
 		t.Fatal("queue wait ignored the approved task deadline")
 	}
-	if first.Context().Err() == nil {
+	// Task cancellation callbacks run independently; observe both completions.
+	select {
+	case <-first.Context().Done():
+	case <-deadlineWait.C:
 		t.Fatal("task expiry did not also cancel the existing model lease")
 	}
 	if err := first.Complete(autopilot.ModelUsage{InputTokens: 1, OutputTokens: 1, Attempted: true}); err != nil {
