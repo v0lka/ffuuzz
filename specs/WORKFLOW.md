@@ -216,6 +216,12 @@ For changes that don't fit the workflows above:
 
 ## CI verification
 
-The Tests workflow runs Go tests once with the race detector and atomic coverage, plus `go vet` and the reachable vulnerability check. PostgreSQL 16 uses the disposable `ffuuzz_fixes_acceptance` database at 127.0.0.1. Set `FFUUZZ_FIX_TEST_DSN` to that database and `FFUUZZ_REQUIRE_DB_TESTS=1` to make missing DB configuration a failure instead of a skip. Optional physical replica tests still require their separate standby configuration.
+The Tests workflow runs Go tests once with the race detector and atomic coverage,
+plus `go vet` and the reachable vulnerability check. The Go job uses Ubuntu 24.04
+and PostgreSQL 16 clients for backup/restore acceptance against the PostgreSQL 16
+service. Its disposable `ffuuzz_fixes_acceptance` database is at 127.0.0.1. Set
+`FFUUZZ_FIX_TEST_DSN` to that database and `FFUUZZ_REQUIRE_DB_TESTS=1` to make
+missing DB configuration a failure instead of a skip. Optional physical replica
+tests still require their separate standby configuration.
 
 The frontend job installs locked dependencies, checks TypeScript, runs Vitest and builds production assets. The reusable coverage-badge workflow consumes the tested coverage artifact on push after both jobs succeed, without running tests again.

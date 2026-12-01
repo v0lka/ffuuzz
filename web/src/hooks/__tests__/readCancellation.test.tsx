@@ -1,6 +1,6 @@
 import { useCampaignRun, useCampaignRuns } from "@/hooks/campaignRuns";
 import { useCaptureStatus } from "@/hooks/captureStatus";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createTestQueryClient } from "@/test/test-utils";
@@ -22,7 +22,9 @@ let server: TestServer, origin: string;
 let requests: { path: string; method: string; closed: boolean }[] = [];
 let postPhase: "accepted" | "headers" | "json" = "accepted", postHeaders = 0;
 const network = vi.fn();
-beforeAll(async () => {
+// A new origin per test keeps fetch's connection pool away from retired sockets.
+beforeEach(async () => {
+    requests = []; postPhase = "accepted"; postHeaders = 0;
     server = createServer((request, response) => {
         const row = { path: request.url!, method: request.method!, closed: false };
         requests.push(row);
@@ -41,14 +43,21 @@ beforeAll(async () => {
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("No test server address");
     origin = `http://127.0.0.1:${address.port}`;
-});
-afterAll(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
-beforeEach(() => {
-    requests = []; postPhase = "accepted"; postHeaders = 0;
-    network.mockReset().mockImplementation((path: string, init?: RequestInit) => nativeFetch(new URL(path, origin), { ...init, headers: { ...Object.fromEntries(new Headers(init?.headers)), Connection: "close" } }).then(response => { if (init?.method === "POST") postHeaders++; return response; }));
+    network.mockReset().mockImplementation((path: string, init?: RequestInit) =>
+        nativeFetch(new URL(path, origin), init).then(response => {
+            if (init?.method === "POST") postHeaders++;
+            return response;
+        }),
+    );
     vi.stubGlobal("fetch", network);
 });
-afterEach(() => { server.closeAllConnections(); vi.unstubAllGlobals(); });
+afterEach(async () => {
+    await new Promise<void>(resolve => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+    });
+    vi.unstubAllGlobals();
+});
 function setup<T>(useRead: () => T) {
     const client = createTestQueryClient();
     client.setDefaultOptions({ queries: { retry: false, gcTime: Infinity } });
@@ -102,9 +111,20 @@ describe("query reads abort their HTTP requests", () => {
         const first = setup(() => useCampaign("shared"));
         const second = renderHook(() => useCampaign("shared"), { wrapper: first.wrapper });
         try {
-            await waitFor(() => expect(requests).toHaveLength(1));
-            first.unmount(); expect(network.mock.calls[0]![1].signal.aborted).toBe(false);
-            second.unmount(); await waitFor(() => expect(requests[0]!.closed).toBe(true));
+            await waitFor(() => {
+                expect(first.result.current.error).toBeNull();
+                expect(second.result.current.error).toBeNull();
+                expect(requests).toHaveLength(1);
+            });
+            expect(network).toHaveBeenCalledTimes(1);
+            const signal = network.mock.calls[0]![1].signal;
+            first.unmount();
+            expect(signal.aborted).toBe(false);
+            expect(requests[0]!.closed).toBe(false);
+            second.unmount();
+            await waitFor(() => expect(requests[0]!.closed).toBe(true));
+            expect(signal.aborted).toBe(true);
+            expect(network).toHaveBeenCalledTimes(1);
         } finally { first.unmount(); second.unmount(); first.client.clear(); }
     });
 

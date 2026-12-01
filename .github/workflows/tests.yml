@@ -12,7 +12,8 @@ permissions:
 jobs:
   test:
     name: Go tests and integration tests
-    runs-on: ubuntu-latest
+    # Ubuntu 24.04 provides the PostgreSQL 16 clients used by restore acceptance.
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -48,6 +49,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes postgresql-client-16
           echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          /usr/lib/postgresql/16/bin/pg_dump --version
+          /usr/lib/postgresql/16/bin/pg_restore --version
       - name: Test with race detector and coverage
         run: go test -p=1 ./... -count=1 -race -coverprofile=coverage.out -covermode=atomic
       - name: Save coverage for badge
