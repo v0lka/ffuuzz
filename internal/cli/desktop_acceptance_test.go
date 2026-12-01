@@ -309,7 +309,8 @@ func (p *desktopAcceptanceProcess) ready(t *testing.T) {
 		}
 		p.token, p.origin = event.Token, u.Scheme+"://"+u.Host
 		p.transport = &http.Transport{Proxy: nil}
-		p.api = &productProcess{base: p.origin, client: &http.Client{Timeout: 10 * time.Second,
+		// Allow the browser discovery's ten-second signature check to return its result.
+		p.api = &productProcess{base: p.origin, client: &http.Client{Timeout: 30 * time.Second,
 			Transport:     desktopAcceptanceBearer{base: p.transport, host: u.Host, token: p.token},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 		return
@@ -335,7 +336,7 @@ func (p *desktopAcceptanceProcess) request(t *testing.T, method, path string, bo
 	t.Helper()
 	response, err := p.api.request(context.Background(), method, path, body, key)
 	if err != nil || response.status != status {
-		t.Fatalf("desktop %s %s failed: status=%d", method, path, response.status)
+		t.Fatalf("desktop %s %s failed: status=%d request_error=%T deadline_exceeded=%t", method, path, response.status, err, errors.Is(err, context.DeadlineExceeded))
 	}
 	if bytes.Contains(response.body, []byte(p.token)) {
 		t.Fatal("desktop response exposed its private API token")

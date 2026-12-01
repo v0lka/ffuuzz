@@ -49,7 +49,7 @@ func (in *GRPCStopAction) UnmarshalJSON(data []byte) error {
 
 func (s *GRPCService) StopGRPCCampaign(ctx context.Context, in GRPCStopAction) (*Operation, error) {
 	// Keep the original encoding, TLS and raw UUID spelling for keyed history.
-	args := GRPCIDAction{RequestKey: in.RequestKey, ID: in.ID, TLS: in.TLS}
+	args := GRPCIDAction(in)
 	if err := grpcInputSize(args); err != nil {
 		return nil, err
 	}

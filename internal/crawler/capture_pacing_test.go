@@ -81,7 +81,9 @@ func TestCrawlCaptureWaitSharesStorageAndCompletionBudgets(t *testing.T) {
 					t.Error("expired capture reached storage", activeCtx.Err(), calls.Load())
 				}
 				close(release)
-				<-first
+				if err := <-first; !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+					t.Error("active capture lost its completion boundary", err)
+				}
 				if shutdown {
 					r.svc.wg.Done()
 					if err := <-closed; !errors.Is(err, context.DeadlineExceeded) {

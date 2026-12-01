@@ -25,7 +25,7 @@ func TestConfiguredModelTransportAdmitsExternalDestinations(t *testing.T) {
 	for _, address := range []string{"api.example.invalid:443", "192.168.1.1:1234", "[::2]:1234"} {
 		conn, err := transport.DialContext(ctx, "tcp", address)
 		if conn != nil {
-			conn.Close()
+			_ = conn.Close()
 			t.Fatal("canceled request connected")
 		}
 		if !errors.Is(err, context.Canceled) {

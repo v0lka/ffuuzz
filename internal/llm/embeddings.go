@@ -85,7 +85,7 @@ func (p *ManagedEmbeddings) Embed(ctx context.Context, texts []string) ([][]floa
 	if err != nil {
 		return nil, embeddingUnavailable(ctx, err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 
 	var result struct {
 		Model string `json:"model"`

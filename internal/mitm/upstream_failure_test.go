@@ -27,7 +27,7 @@ func TestUpstreamDisconnectRetainsRequestWithoutInventingResponse(t *testing.T) 
 	p.transport = &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
 		client, server := net.Pipe()
 		go func() {
-			defer server.Close()
+			defer func() { _ = server.Close() }()
 			request, err := http.ReadRequest(bufio.NewReader(server))
 			if err == nil {
 				_, err = io.Copy(io.Discard, request.Body)

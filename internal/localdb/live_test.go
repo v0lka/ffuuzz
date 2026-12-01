@@ -235,8 +235,12 @@ func TestLiveLocalDBOwnedOrphanRecovery(t *testing.T) {
 	if err := helper.Start(); err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan error, 1)
-	go func() { done <- helper.Wait() }()
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = helper.Wait()
+		close(done)
+	}()
 	finished := false
 	t.Cleanup(func() {
 		if !finished {
@@ -252,9 +256,9 @@ func TestLiveLocalDBOwnedOrphanRecovery(t *testing.T) {
 			break
 		}
 		select {
-		case err := <-done:
+		case <-done:
 			finished = true
-			t.Fatalf("owned helper failed before readiness: %v", err)
+			t.Fatalf("owned helper failed before readiness: %v", waitErr)
 		case <-time.After(25 * time.Millisecond):
 		}
 	}

@@ -219,9 +219,10 @@ func testEarlyIOErrorContract(t *testing.T, compat bool) {
 		_ = outputW.Close()
 	}
 	stopClose := context.AfterFunc(ctx, closePipes)
-	done := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
-		done <- s.SDK.Run(ctx, &sdk.IOTransport{Reader: inputR, Writer: outputW, MaxLineLength: operations.MaxImportBytes + (1 << 20)})
+		defer close(done)
+		_ = s.SDK.Run(ctx, &sdk.IOTransport{Reader: inputR, Writer: outputW, MaxLineLength: operations.MaxImportBytes + (1 << 20)})
 	}()
 	t.Cleanup(func() {
 		cancel()

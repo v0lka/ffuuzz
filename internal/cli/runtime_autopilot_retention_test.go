@@ -251,8 +251,8 @@ func TestAutopilotRetentionRefreshWiringAndRuntimeDrain(t *testing.T) {
 				select {
 				case <-databaseClosed:
 					t.Fatal("database closed during compaction drain")
-				case <-done:
-					t.Fatal("runtime returned during compaction drain")
+				case err := <-done:
+					t.Fatal("runtime returned during compaction drain", err)
 				default:
 				}
 				unblock()

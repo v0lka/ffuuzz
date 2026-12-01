@@ -1,6 +1,9 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
 import { afterEach, beforeEach, vi } from "vitest";
+
+// Real HTTP and lazy page imports can exceed the one-second default on CI.
+configure({ asyncUtilTimeout: 3_000 });
 
 afterEach(() => {
     cleanup();

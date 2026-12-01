@@ -238,7 +238,7 @@ func TestBrowserCrawlAuxiliaryCannotBorrowTargetCredentials(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html")
-		fmt.Fprintf(w, `<script>
+		_, _ = fmt.Fprintf(w, `<script>
 			fetch(%q).then(response => response.text())
 				.then(text => fetch('?result=' + encodeURIComponent(text), {mode: 'no-cors'}));
 		</script>`, *targetURL.Load()+"/app/private")
@@ -260,10 +260,10 @@ func TestBrowserCrawlAuxiliaryCannotBorrowTargetCredentials(t *testing.T) {
 				if r.URL.Query().Has("primary") {
 					primaryRequest.Store(true)
 				}
-				fmt.Fprint(w, "protected")
+				_, _ = fmt.Fprint(w, "protected")
 			} else {
 				w.WriteHeader(http.StatusUnauthorized)
-				fmt.Fprint(w, "unauthorized")
+				_, _ = fmt.Fprint(w, "unauthorized")
 			}
 			return
 		}
@@ -271,7 +271,7 @@ func TestBrowserCrawlAuxiliaryCannotBorrowTargetCredentials(t *testing.T) {
 			t.Error("controlled navigation lost configured credentials")
 		}
 		w.Header().Set("Content-Type", "text/html")
-		fmt.Fprintf(w, `<a href="%s/app/aux">auxiliary</a><a href="%s/app/redirect">redirect</a><script>fetch('/app/private?primary=1')</script>`, auxiliary.URL, auxiliary.URL)
+		_, _ = fmt.Fprintf(w, `<a href="%s/app/aux">auxiliary</a><a href="%s/app/redirect">redirect</a><script>fetch('/app/private?primary=1')</script>`, auxiliary.URL, auxiliary.URL)
 	}))
 	defer target.Close()
 	targetURL.Store(&target.URL)
@@ -301,7 +301,7 @@ func TestBrowserCrawlAuxiliaryNavigationCannotChangeTargetSession(t *testing.T) 
 	var targetURL atomic.Pointer[string]
 	auxiliary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		fmt.Fprintf(w, "<script>location.replace(%q)</script>", *targetURL.Load()+"/app/public-cookie")
+		_, _ = fmt.Fprintf(w, "<script>location.replace(%q)</script>", *targetURL.Load()+"/app/public-cookie")
 	}))
 	defer auxiliary.Close()
 	auxiliaryOrigin := strings.Replace(auxiliary.URL, "127.0.0.1", "localhost", 1)
@@ -313,13 +313,13 @@ func TestBrowserCrawlAuxiliaryNavigationCannotChangeTargetSession(t *testing.T) 
 			publicRequest.Store(r.Header.Get("Cookie") == "" && r.Header.Get("Authorization") == "")
 			http.SetCookie(w, &http.Cookie{Name: "session", Value: "public", Path: "/"})
 			w.Header().Set("Clear-Site-Data", `"cookies"`)
-			fmt.Fprint(w, "public")
+			_, _ = fmt.Fprint(w, "public")
 		case "/app/check":
 			c, err := r.Cookie("session")
 			originalSession.Store(err == nil && c.Value == "configured")
-			fmt.Fprint(w, "checked")
+			_, _ = fmt.Fprint(w, "checked")
 		default:
-			fmt.Fprintf(w, `<a href="%s/app/aux">auxiliary</a><a href="/app/check">check</a>`, auxiliaryOrigin)
+			_, _ = fmt.Fprintf(w, `<a href="%s/app/aux">auxiliary</a><a href="/app/check">check</a>`, auxiliaryOrigin)
 		}
 	}))
 	defer target.Close()

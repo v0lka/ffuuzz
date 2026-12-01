@@ -193,8 +193,11 @@ func newNumericIDPeer(t *testing.T, server *sdk.Server) *numericIDPeer {
 	outputR, outputW := io.Pipe()
 	closePipes := func() { _ = inputR.Close(); _ = inputW.Close(); _ = outputR.Close(); _ = outputW.Close() }
 	stop := context.AfterFunc(ctx, closePipes)
-	done := make(chan error, 1)
-	go func() { done <- server.Run(ctx, &sdk.IOTransport{Reader: inputR, Writer: outputW}) }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = server.Run(ctx, &sdk.IOTransport{Reader: inputR, Writer: outputW})
+	}()
 	t.Cleanup(func() {
 		cancel()
 		stop()

@@ -168,7 +168,7 @@ func (f *attemptE2EFixture) runWithoutSettlement(ctx context.Context, claimID st
 		return model.ReproductionResult{}, err
 	}
 	defer release()
-	return f.ops.FindingService.ReproducePrepared(bound, f.input.artifact, record.Runs)
+	return f.ops.ReproducePrepared(bound, f.input.artifact, record.Runs)
 }
 
 // The fixture owns a preclaimed attempt. Let the production owner handle

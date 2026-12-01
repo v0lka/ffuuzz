@@ -91,7 +91,7 @@ func TestGRPCStopPreservesLegacyEncodingAndHistoricalReceipt(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/tls=%t", status, tls.RootCAPEM != ""), func(t *testing.T) {
 				rawID := "{" + strings.ToUpper(grpcStopCampaignID) + "}"
 				legacy := GRPCIDAction{RequestKey: "historical", ID: rawID, TLS: tls}
-				input := GRPCStopAction{RequestKey: legacy.RequestKey, ID: legacy.ID, TLS: legacy.TLS}
+				input := GRPCStopAction(legacy)
 				oldJSON, _ := json.Marshal(legacy)
 				newJSON, _ := json.Marshal(input)
 				if !bytes.Equal(oldJSON, newJSON) {
@@ -115,7 +115,7 @@ func TestGRPCStopPreservesLegacyEncodingAndHistoricalReceipt(t *testing.T) {
 				controls := newGRPCStopControls()
 				var canceled atomic.Int32
 				service := NewEphemeral(Config{Ledger: ledger, RunControls: controls, CancelRun: func(model.RunControl) { canceled.Add(1) }})
-				defer service.Close(context.Background())
+				defer func() { _ = service.Close(context.Background()) }()
 				got, err := service.StopGRPCCampaign(context.Background(), input)
 				if err != nil || !reflect.DeepEqual(got, &spec) {
 					t.Fatalf("historical receipt changed: got=%+v err=%v", got, err)
@@ -146,7 +146,7 @@ func TestGRPCStopReservedIdentityWithoutJournal(t *testing.T) {
 	flow := &grpcStopFlow{}
 	var canceled atomic.Int32
 	service := NewEphemeral(Config{Ledger: ledger, RunControls: controls, CancelRun: func(model.RunControl) { canceled.Add(1) }, GRPCFlow: flow})
-	defer service.Close(context.Background())
+	defer func() { _ = service.Close(context.Background()) }()
 	ledger.unavailable.Store(true) // Keyless Stop must not need the ordinary ledger.
 	spelling := []string{grpcStopCampaignID, strings.ToUpper(grpcStopCampaignID), "{" + grpcStopCampaignID + "}", strings.ReplaceAll(grpcStopCampaignID, "-", "")}
 	ids := make(chan string, 12)
@@ -208,7 +208,7 @@ func TestGRPCStopValidationPrecedence(t *testing.T) {
 				cfg.CancelRun = func(model.RunControl) {}
 			}
 			service := NewEphemeral(cfg)
-			defer service.Close(context.Background())
+			defer func() { _ = service.Close(context.Background()) }()
 			cases := []struct{ key, id, code string }{
 				{strings.Repeat("x", 129), "invalid", "INVALID_REQUEST_KEY"},
 				{strings.Repeat("x", 129), grpcStopCampaignID, "INVALID_REQUEST_KEY"},
@@ -272,7 +272,7 @@ func TestGRPCStopLegacyFallbackSurvivesRetryAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	restarted := NewEphemeral(Config{Ledger: ledger})
-	defer restarted.Close(context.Background())
+	defer func() { _ = restarted.Close(context.Background()) }()
 	got, err := restarted.StopGRPCCampaign(context.Background(), in)
 	if err != nil || !reflect.DeepEqual(got, done) {
 		t.Fatal("restart lost original result", got, err)
@@ -293,7 +293,7 @@ func TestGRPCStopControlFailureAndLostAcknowledgement(t *testing.T) {
 		default:
 		}
 	}})
-	defer service.Close(context.Background())
+	defer func() { _ = service.Close(context.Background()) }()
 	controls.fail.Store(true)
 	if o, err := service.StopGRPCCampaign(context.Background(), GRPCStopAction{ID: grpcStopCampaignID}); err == nil || o != nil {
 		t.Fatal("failed control write was accepted", o, err)
@@ -326,7 +326,7 @@ func TestGRPCStopControlFailureAndLostAcknowledgement(t *testing.T) {
 		t.Fatal(err)
 	}
 	restarted := NewEphemeral(Config{Ledger: ledger, RunControls: controls, CancelRun: func(model.RunControl) {}})
-	defer restarted.Close(context.Background())
+	defer func() { _ = restarted.Close(context.Background()) }()
 	again, err := restarted.StopGRPCCampaign(context.Background(), GRPCStopAction{ID: grpcStopCampaignID})
 	if err != nil || again.ID != got.ID {
 		t.Fatal("saved control receipt changed after service restart", again, err)
@@ -348,7 +348,7 @@ func TestGRPCStopEmptyKeyMatchesOmission(t *testing.T) {
 	ledger.unavailable.Store(true)
 	controls := newGRPCStopControls()
 	service := NewEphemeral(Config{Ledger: ledger, RunControls: controls, CancelRun: func(model.RunControl) {}})
-	defer service.Close(context.Background())
+	defer func() { _ = service.Close(context.Background()) }()
 	first, err := service.StopGRPCCampaign(context.Background(), omitted)
 	if err != nil {
 		t.Fatal(err)

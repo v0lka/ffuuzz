@@ -9,7 +9,7 @@ FFUUZZ records HTTP and HTTPS traffic through a MITM proxy, replays it with muta
 
 ### Prerequisites
 
-- Go 1.27.3+
+- Go 1.27.4+
 - Node.js 24.x (for building or developing the UI)
 - PostgreSQL 16+ (or use Docker Compose)
 

@@ -53,7 +53,7 @@ function setup<T>(useRead: () => T) {
     const client = createTestQueryClient();
     client.setDefaultOptions({ queries: { retry: false, gcTime: Infinity } });
     const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
-    return { client, ...renderHook(useRead, { wrapper }) };
+    return { client, wrapper, ...renderHook(useRead, { wrapper }) };
 }
 
 describe("query reads abort their HTTP requests", () => {
@@ -99,15 +99,13 @@ describe("query reads abort their HTTP requests", () => {
     });
 
     it("keeps a shared read alive until its last observer leaves", async () => {
-        const client = createTestQueryClient();
-        const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
-        const first = renderHook(() => useCampaign("shared"), { wrapper });
-        const second = renderHook(() => useCampaign("shared"), { wrapper });
+        const first = setup(() => useCampaign("shared"));
+        const second = renderHook(() => useCampaign("shared"), { wrapper: first.wrapper });
         try {
             await waitFor(() => expect(requests).toHaveLength(1));
             first.unmount(); expect(network.mock.calls[0]![1].signal.aborted).toBe(false);
             second.unmount(); await waitFor(() => expect(requests[0]!.closed).toBe(true));
-        } finally { first.unmount(); second.unmount(); client.clear(); }
+        } finally { first.unmount(); second.unmount(); first.client.clear(); }
     });
 
     it("does not send stop or cancel commands for accepted background work on unmount", async () => {

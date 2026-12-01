@@ -73,9 +73,10 @@ func TestSaveListenerTLSPrecedenceAndAtomicRejection(t *testing.T) {
 				t.Setenv("FFUUZZ_API_TLS_CERT", certPath)
 			}
 			var flags []string
-			if tc.flags == "pair" {
+			switch tc.flags {
+			case "pair":
 				flags = []string{"-api-tls-cert", certPath, "-api-tls-key", keyPath}
-			} else if tc.flags == "empty" {
+			case "empty":
 				flags = []string{"-api-tls-cert=", "-api-tls-key="}
 			}
 			active, err := config.LoadFile(flags, path)

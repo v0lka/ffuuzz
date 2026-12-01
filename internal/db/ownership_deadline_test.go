@@ -22,12 +22,12 @@ func TestOwnershipProbeOwnsOneBoundedDeadline(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				pool, mock := newTestDB(t)
-				defer pool.Close()
+				defer func() { _ = pool.Close() }()
 				owner, err := pool.Connx(context.Background())
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer owner.Close()
+				defer func() { _ = owner.Close() }()
 				d := &Database{DB: pool, owner: owner, generation: 7}
 				mock.ExpectQuery("SELECT EXISTS.*pg_locks").WithArgs(int64(7)).WillDelayFor(tc.delay).WillReturnRows(sqlmock.NewRows([]string{"valid"}).AddRow(true))
 				start := time.Now()

@@ -343,7 +343,7 @@ func TestCrawlReportsProxyCleanupTimeoutSeparately(t *testing.T) {
 	svc := crawler.New(jobs, nil, func(context.Context, model.CrawlConfig, func(context.Context, *http.Request) error, func(model.Exchange, *url.URL) error) (*crawler.ProxyEndpoint, error) {
 		return &crawler.ProxyEndpoint{URL: proxy.URL, Close: func(context.Context) error { return context.DeadlineExceeded }}, nil
 	}, "", zerolog.Nop())
-	defer svc.Close(context.Background())
+	defer func() { _ = svc.Close(context.Background()) }()
 	robots := false
 	job, err := svc.Start(context.Background(), model.CrawlConfig{TargetURL: "http://example.test/", RespectRobots: &robots})
 	if err != nil {

@@ -206,8 +206,8 @@ func TestLiveCOPYCancellationBeforeDriverWatcher(t *testing.T) {
 		// Unblock an unfixed driver so the assertion fails without hanging the suite.
 		sockets.close()
 		gate.release()
-		<-done
-		t.Fatal("COPY rollback waited for the delayed driver watcher")
+		err := <-done
+		t.Fatal("COPY rollback waited for the delayed driver watcher", err)
 	}
 	sockets.copyActive.Store(false)
 	gate.release()

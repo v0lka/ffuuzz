@@ -49,13 +49,17 @@ func RunWorker(input io.Reader) int {
 	if command.Start() != nil {
 		return 1
 	}
-	done := make(chan error, 1)
-	go func() { done <- command.Wait() }()
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = command.Wait()
+		close(done)
+	}()
 	parentGone := make(chan struct{})
 	go func() { _, _ = io.Copy(io.Discard, input); close(parentGone) }()
 	select {
-	case err := <-done:
-		if err != nil {
+	case <-done:
+		if waitErr != nil {
 			return 1
 		}
 		return 0

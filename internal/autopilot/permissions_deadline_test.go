@@ -71,7 +71,11 @@ func TestApprovalLostAcknowledgementSynchronizesDeadlineAndKeepsLane(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer lease.Complete(ModelUsage{Attempted: true, Estimated: true})
+			defer func() {
+				if err := lease.Complete(ModelUsage{Attempted: true, Estimated: true}); err != nil {
+					t.Error("inference lease settlement failed", err)
+				}
+			}()
 			// Keep a pre-update slot active while the new concurrency cap is one.
 			release, err := guard.Lane.Enter(context.Background())
 			if err != nil {

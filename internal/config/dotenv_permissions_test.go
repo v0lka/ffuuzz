@@ -42,7 +42,7 @@ func TestDotEnvSecretPermissionsWarnWithoutChangingStartup(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer reader.Close()
+			defer func() { _ = reader.Close() }()
 			previous := os.Stderr
 			os.Stderr = writer
 			err = loadDotEnv(path)

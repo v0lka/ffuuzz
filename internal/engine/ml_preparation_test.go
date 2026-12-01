@@ -38,12 +38,13 @@ func TestMLUnpreparedEmbeddingsKeepReasonWithoutTargetControls(t *testing.T) {
 			provider := &preparationFailureEmbedding{code: code}
 			ctx := context.Background()
 			want := code
-			if code == "cancelled" {
+			switch code {
+			case "cancelled":
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithCancel(ctx)
 				cancel()
 				want = "ML_TIMEOUT"
-			} else if code == "deadline" {
+			case "deadline":
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
 				defer cancel()

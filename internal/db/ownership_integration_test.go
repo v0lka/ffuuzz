@@ -17,7 +17,7 @@ func TestLiveSlowOwnershipProbePreservesSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer runtime.Close()
+	defer func() { _ = runtime.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var pid int
@@ -28,7 +28,7 @@ func TestLiveSlowOwnershipProbePreservesSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Rollback()
+	defer func() { _ = lock.Rollback() }()
 	if _, err := lock.ExecContext(ctx, "LOCK TABLE runtime_owner IN ACCESS EXCLUSIVE MODE"); err != nil {
 		t.Fatal(err)
 	}
