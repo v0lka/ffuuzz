@@ -1,0 +1,51 @@
+name: macOS desktop
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ['internal/**', 'cmd/**', 'web/**', 'desktop/**', 'scripts/macos/**', 'third_party/**', 'go.mod', 'go.sum', 'Makefile', '.github/workflows/desktop.yml']
+  pull_request:
+    paths: ['internal/**', 'cmd/**', 'web/**', 'desktop/**', 'scripts/macos/**', 'third_party/**', 'go.mod', 'go.sum', 'Makefile', '.github/workflows/desktop.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    # Native arm64 CI; compilation retains macOS 14 as the deployment target.
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: go mod download
+      - name: Check bundle manifest and source identity
+        run: |
+          python3 -m unittest discover -s scripts/macos -p 'test_*.py' -v
+          go test ./internal/buildinfo -race -count=1
+      - name: Build the complete local distribution
+        run: make build-macos
+      - name: Check native origin and protocol policy
+        run: |
+          swiftc -O -target arm64-apple-macosx14.0 desktop/macos/DesktopProtocol.swift desktop/macos/tests/PolicyTests.swift -o "$RUNNER_TEMP/ffuuzz-desktop-policy"
+          "$RUNNER_TEMP/ffuuzz-desktop-policy"
+      - name: Exercise owned PostgreSQL and packaged backend
+        env:
+          FFUUZZ_LOCALDB_TEST_BUNDLE: ${{ github.workspace }}/build/macos/FFUUZZ.app/Contents
+          FFUUZZ_DESKTOP_TEST_CONTENTS: ${{ github.workspace }}/build/macos/FFUUZZ.app/Contents
+          FFUUZZ_REQUIRE_DESKTOP_TESTS: '1'
+        run: go test ./internal/localdb ./internal/app ./internal/cli -race -count=1 -timeout=10m

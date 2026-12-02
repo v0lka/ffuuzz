@@ -4,15 +4,14 @@ package anomaly
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
 	"os"
 	"regexp"
-	"strings"
 
 	"github.com/rs/zerolog"
 
 	"ffuuzz/internal/model"
-	"ffuuzz/internal/replayer"
 )
 
 // AnomalyHit represents a detected anomaly from a single exchange.
@@ -31,9 +30,15 @@ type AnomalyHit struct {
 	ResultBody []byte
 
 	// Filled by the worker (not by detectors):
-	OriginalRequest  model.RequestData // pre-mutation request for diff-based payload
-	HitExchangeIndex int               // index of this hit's exchange in the session
-	OpsByExchange    [][]string        // operators applied per exchange across the session
+	OriginalRequest          model.RequestData              // pre-mutation request for diff-based payload
+	HitExchangeIndex         int                            // index of this hit's exchange in the session
+	MutationTrace            *model.MutationTrace           // generated candidate metadata; never consumed by detectors
+	RequestBeforeReplay      *model.RequestData             `json:"-"` // private generated input for stable deduplication
+	SignaturePrefix          []model.Exchange               `json:"-"` // private generated preparation, without fresh replay values
+	SignatureExtractionRules []model.ResponseExtractionRule `json:"-"` // private ordered policy, never extracted values
+	OpsByExchange            [][]string                     // operators applied per exchange across the session
+	ControlSession           *model.RecordingSession        // restored request, or original sequence for a sequence proof
+	SequenceCriterion        *model.SequenceCriterion       // explicit sequence proof, with an independent control index
 }
 
 // BaselineEntry holds per-endpoint baseline data.
@@ -42,18 +47,32 @@ type BaselineEntry struct {
 	Endpoint   string
 	P50Ms      int64
 	StatusCode int
+	// Controls are fresh, complete responses for this exact request and prefix.
+	Controls        []model.ExchangeResult
+	OriginalRequest model.RequestData
+	TargetURL       string
 }
 
 // Detector checks a replay result against baseline for anomalies.
 type Detector interface {
-	Detect(ex model.Exchange, result replayer.ExchangeResult, baseline *BaselineEntry, cfg model.AnomalyConfig) []AnomalyHit
+	Detect(ex model.Exchange, result model.ExchangeResult, baseline *BaselineEntry, cfg model.AnomalyConfig) []AnomalyHit
 }
 
 // TimeoutDetector flags exchanges that exceeded the request timeout.
 type TimeoutDetector struct{}
 
-func (d *TimeoutDetector) Detect(ex model.Exchange, result replayer.ExchangeResult, _ *BaselineEntry, cfg model.AnomalyConfig) []AnomalyHit {
-	if result.Err == nil {
+func (d *TimeoutDetector) Detect(ex model.Exchange, result model.ExchangeResult, _ *BaselineEntry, cfg model.AnomalyConfig) []AnomalyHit {
+	if result.Err == nil || result.ContextErr != nil || !result.RequestSent {
+		return nil
+	}
+	if result.FailurePhase != model.PhaseResponseHeaders && result.FailurePhase != model.PhaseResponseBody {
+		return nil
+	}
+	// DNS/connect errors, including a failure following a redirect, do not
+	// establish that the target stalled while processing this request.
+	var dnsErr *net.DNSError
+	var opErr *net.OpError
+	if errors.As(result.Err, &dnsErr) || (errors.As(result.Err, &opErr) && opErr.Op == "dial") {
 		return nil
 	}
 
@@ -63,7 +82,10 @@ func (d *TimeoutDetector) Detect(ex model.Exchange, result replayer.ExchangeResu
 			Method:   ex.Request.Method,
 			Endpoint: ex.Request.Path,
 			Details: model.FindingDetails{
-				ObservedMs: result.DurationMs,
+				ObservedMs:   result.DurationMs,
+				TimeoutMs:    result.TimeoutMs,
+				TimeoutPhase: result.FailurePhase,
+				HTTPStatus:   result.StatusCode,
 			},
 			Exchange:   ex,
 			ResultBody: result.RespBody,
@@ -75,16 +97,18 @@ func (d *TimeoutDetector) Detect(ex model.Exchange, result replayer.ExchangeResu
 // ServerErrorDetector flags exchanges that returned HTTP 5xx status codes.
 type ServerErrorDetector struct{}
 
-func (d *ServerErrorDetector) Detect(ex model.Exchange, result replayer.ExchangeResult, baseline *BaselineEntry, cfg model.AnomalyConfig) []AnomalyHit {
-	if !cfg.Detect5xx || result.Err != nil {
+func (d *ServerErrorDetector) Detect(ex model.Exchange, result model.ExchangeResult, baseline *BaselineEntry, cfg model.AnomalyConfig) []AnomalyHit {
+	if !cfg.Detect5xx || !CompleteResponse(result) {
 		return nil
 	}
-	if result.StatusCode < 500 {
+	if result.StatusCode < 500 || result.StatusCode > 599 {
 		return nil
 	}
-	// Only flag if baseline was not a 5xx
-	if baseline != nil && baseline.StatusCode >= 500 {
-		return nil
+	// Recorded status is advisory. Only fresh controls on the current target
+	// can establish whether this error was introduced by the mutation.
+	baselineStatus := 0
+	if baseline != nil {
+		baselineStatus = baseline.StatusCode
 	}
 
 	return []AnomalyHit{{
@@ -92,8 +116,10 @@ func (d *ServerErrorDetector) Detect(ex model.Exchange, result replayer.Exchange
 		Method:   ex.Request.Method,
 		Endpoint: ex.Request.Path,
 		Details: model.FindingDetails{
-			HTTPStatus: result.StatusCode,
-			ObservedMs: result.DurationMs,
+			HTTPStatus:     result.StatusCode,
+			ObservedMs:     result.DurationMs,
+			TimeoutMs:      result.TimeoutMs,
+			BaselineStatus: baselineStatus,
 		},
 		Exchange:   ex,
 		ResultBody: result.RespBody,
@@ -103,16 +129,27 @@ func (d *ServerErrorDetector) Detect(ex model.Exchange, result replayer.Exchange
 // LatencyDetector flags exchanges whose latency exceeds the baseline by a configured multiplier.
 type LatencyDetector struct{}
 
-func (d *LatencyDetector) Detect(ex model.Exchange, result replayer.ExchangeResult, baseline *BaselineEntry, cfg model.AnomalyConfig) []AnomalyHit {
-	if result.Err != nil || baseline == nil {
+func (d *LatencyDetector) Detect(ex model.Exchange, result model.ExchangeResult, baseline *BaselineEntry, cfg model.AnomalyConfig) []AnomalyHit {
+	if !CompleteResponse(result) || baseline == nil || baseline.P50Ms < 0 {
 		return nil
 	}
 	multiplier := cfg.LatencyMultiplier
-	if multiplier <= 0 {
+	if multiplier <= 1 || math.IsNaN(multiplier) || math.IsInf(multiplier, 0) {
 		return nil
 	}
-	threshold := int64(float64(baseline.P50Ms) * multiplier)
-	if result.DurationMs <= threshold {
+	base := math.Max(1, float64(baseline.P50Ms))
+	minMs, delta := cfg.LatencyMinMs, cfg.LatencyMinDeltaMs
+	if minMs <= 0 {
+		minMs = 100
+	}
+	if delta <= 0 {
+		delta = 100
+	}
+	threshold := math.Max(base*multiplier, math.Max(float64(minMs), base+float64(delta)))
+	for _, control := range baseline.Controls {
+		threshold = math.Max(threshold, float64(control.DurationMs)+float64(delta))
+	}
+	if float64(result.DurationMs) <= threshold {
 		return nil
 	}
 
@@ -123,6 +160,8 @@ func (d *LatencyDetector) Detect(ex model.Exchange, result replayer.ExchangeResu
 		Details: model.FindingDetails{
 			BaselineMs: baseline.P50Ms,
 			ObservedMs: result.DurationMs,
+			HTTPStatus: result.StatusCode, TimeoutMs: result.TimeoutMs,
+			RuleID: "latency", LatencyThresholdMs: threshold,
 		},
 		Exchange:   ex,
 		ResultBody: result.RespBody,
@@ -138,7 +177,18 @@ type RegexDetector struct {
 // Invalid patterns are logged and skipped.
 func NewRegexDetector(patterns []string, logger zerolog.Logger) *RegexDetector {
 	d := &RegexDetector{}
+	seen := map[string]bool{}
 	for _, p := range patterns {
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		if len(d.compiled) >= 64 {
+			break
+		}
+		if len(p) > 4096 {
+			continue
+		}
 		re, err := regexp.Compile(p)
 		if err != nil {
 			logger.Warn().Str("pattern", p).Err(err).Msg("invalid regex pattern, skipping")
@@ -149,17 +199,30 @@ func NewRegexDetector(patterns []string, logger zerolog.Logger) *RegexDetector {
 	return d
 }
 
-func (d *RegexDetector) Detect(ex model.Exchange, result replayer.ExchangeResult, _ *BaselineEntry, _ model.AnomalyConfig) []AnomalyHit {
-	if result.Err != nil || len(d.compiled) == 0 || len(result.RespBody) == 0 {
+func (d *RegexDetector) Detect(ex model.Exchange, result model.ExchangeResult, baseline *BaselineEntry, _ model.AnomalyConfig) []AnomalyHit {
+	if !CompleteResponse(result) || len(d.compiled) == 0 || len(result.RespBody) == 0 || len(result.RespBody) > maxCompareBody {
 		return nil
 	}
 
+	var hits []AnomalyHit
 	for _, re := range d.compiled {
 		loc := re.FindIndex(result.RespBody)
-		if loc == nil {
+		if loc == nil || loc[0] == loc[1] {
 			continue
 		}
-		return []AnomalyHit{{
+		seen := false
+		if baseline != nil {
+			for _, control := range baseline.Controls {
+				if re.Match(control.RespBody) {
+					seen = true
+					break
+				}
+			}
+		}
+		if seen {
+			continue
+		}
+		hits = append(hits, AnomalyHit{
 			Type:     model.FindingRegexMatch,
 			Method:   ex.Request.Method,
 			Endpoint: ex.Request.Path,
@@ -170,12 +233,13 @@ func (d *RegexDetector) Detect(ex model.Exchange, result replayer.ExchangeResult
 				MatchOffset:   loc[0],
 				MatchSnippet:  matchSnippet(result.RespBody, loc[0], loc[1]),
 				BodyTotalSize: len(result.RespBody),
+				TimeoutMs:     result.TimeoutMs, RuleID: ruleID("regex", re.String()),
 			},
 			Exchange:   ex,
 			ResultBody: result.RespBody,
-		}}
+		})
 	}
-	return nil
+	return hits
 }
 
 // matchSnippetWindow controls how many bytes around a regex match are stored
@@ -189,17 +253,11 @@ func matchSnippet(body []byte, start, end int) string {
 	if start < 0 || start > len(body) {
 		return ""
 	}
-	if end < start {
-		end = start
-	}
-	if end > len(body) {
-		end = len(body)
-	}
 	from := start - matchSnippetWindow/2
 	if from < 0 {
 		from = 0
 	}
-	to := end + matchSnippetWindow/2
+	to := from + matchSnippetWindow
 	if to > len(body) {
 		to = len(body)
 	}
@@ -226,28 +284,61 @@ func NewMultiDetector(cfg model.AnomalyConfig, logger zerolog.Logger) *MultiDete
 	if len(cfg.RegexPatterns) > 0 {
 		md.detectors = append(md.detectors, NewRegexDetector(cfg.RegexPatterns, logger))
 	}
+	if cfg.DetectStatusCodeChanges {
+		md.detectors = append(md.detectors, &StatusCodeChangeDetector{})
+	}
+	if cfg.DetectResponseSize {
+		md.detectors = append(md.detectors, &ResponseSizeDetector{})
+	}
+	if cfg.DetectHeaderChanges {
+		md.detectors = append(md.detectors, &HeaderChangeDetector{})
+	}
+	if cfg.DetectDiff {
+		md.detectors = append(md.detectors, &DiffDetector{})
+	}
+	if cfg.DetectConnectionResets {
+		md.detectors = append(md.detectors, &ConnectionResetDetector{})
+	}
+	if cfg.DetectRedirects {
+		md.detectors = append(md.detectors, &RedirectDetector{})
+	}
+	if cfg.DetectReflections {
+		md.detectors = append(md.detectors, &ReflectionDetector{})
+	}
 	return md
 }
 
-func (md *MultiDetector) Detect(ex model.Exchange, result replayer.ExchangeResult, baseline *BaselineEntry, cfg model.AnomalyConfig) []AnomalyHit {
+func (md *MultiDetector) Detect(ex model.Exchange, result model.ExchangeResult, baseline *BaselineEntry, cfg model.AnomalyConfig) []AnomalyHit {
 	var hits []AnomalyHit
 	for _, d := range md.detectors {
 		hits = append(hits, d.Detect(ex, result, baseline, cfg)...)
+	}
+	// Descriptive scores use fresh controls and never create or confirm hits.
+	if len(hits) > 0 && CompleteResponse(result) && result.DurationMs >= 0 {
+		if profile := freshStatistics(baseline); profile != nil {
+			for i := range hits {
+				hits[i].Details.Statistics = profile.compare(result)
+			}
+		}
 	}
 	return hits
 }
 
 // isTimeoutError checks whether an error represents a timeout condition,
-// using standard library checks with a string-based fallback for edge cases.
+// using typed errors, including errors wrapped by fmt.Errorf or url.Error.
 func isTimeoutError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
-	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
 		return true
 	}
 	if os.IsTimeout(err) {
 		return true
 	}
-	return strings.Contains(err.Error(), "timeout") || strings.Contains(err.Error(), "deadline")
+	return false
 }

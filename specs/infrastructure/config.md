@@ -1,194 +1,112 @@
-# Application Configuration
+# Configuration loading and saved settings
 
-## Responsibility
+`internal/config` owns typed settings, defaults, validation and startup precedence. `internal/settings.Service` owns the server-selected `.env` editor independently of REST. Configuration changes are saved for the next process start; they are not applied live.
 
-Loads application configuration from four sources with a strict priority chain: CLI flags > environment variables (`FFUUZZ_*` via `os.Getenv`) > `.env` file (parsed by `godotenv` with a wrapper that pre-expands `${VAR}`/`$VAR` references against the OS environment) > `DefaultConfig()` defaults. Invalid values produce warnings to stderr but do not fail the load — the default is used instead.
+## Startup precedence
 
-## Key Files
+`Load(args)` starts with `DefaultConfig()`, loads `.env` without replacing present environment variables, reads effective environment values and finally applies explicit CLI flags. `ParseDotEnv` supports startup variable expansion while preserving escaped and single-quoted dollars. Missing `.env` is allowed; unreadable or malformed input fails configuration loading. On POSIX systems, a readable file with nonempty credentials or connection settings and group/other permission bits produces one warning. Loading neither changes file permissions nor prints secrets; saved editor writes retain their private-file publication rules.
 
-| File                        | Role                                                               |
-| --------------------------- | ------------------------------------------------------------------ |
-| `internal/config/config.go` | `Config` struct, `Load()`, `DefaultConfig()`, all sub-config types |
-| `internal/api/config.go`    | `GET/PUT /api/v1/config` handlers, `.env` line-by-line writer, field validators, API request/response types |
+Editable scalar fields share `ParseSettings`, `SettingFields` and `Config.SettingValues`. Some invalid environment values use parser defaults and warnings; unsupported model protocol, unsafe addresses and other strict startup checks fail. Explicit invalid flags fail before application construction. `SettingValues` includes private strings and is not a public API response.
 
-## Core Types
+`Config.SettingOrigins` records each catalogued field's selected source before dotenv mutates the environment and after explicit flags are parsed. Present empty environment values prevent dotenv from setting that variable; the effective parser default is marked as a fallback. Origins retain no original secret values. Advanced resource, storage, access and connection settings keep their own strict validation.
 
-```go
-type Config struct {
-    APIAddress      string          // default: ":8081"
-    ProxyAddress    string          // default: ":8080"
-    DatabaseURI     string          // default: "postgres://ffuuzz:ffuuzz@localhost:5432/ffuuzz?sslmode=disable"
-    ArtifactDir     string          // default: "./artifacts"
-    ReqTimeout      time.Duration   // default: 3s
-    ShutdownTimeout time.Duration   // default: 30s
-    Workers         int             // default: 8
-    RPS             int             // default: 50
-    MaxBodyBytes    int             // default: 64KB (65536)
-    TLSSkipVerify   bool            // default: true
-    TLS             TLSConfig
-    CertCache       CertCacheConfig
-    LLM             LLMConfig
-}
+Defaults and accepted ranges are defined in code, not duplicated in this document. The required Go version is declared in [`go.mod`](../../go.mod).
 
-type TLSConfig struct {
-    MinVersion            uint16        // tls.VersionTLS12 or tls.VersionTLS13
-    HandshakeTimeout      time.Duration // default: 10s
-    CipherSuites          []uint16      // optional, nil = Go defaults
-    DisableSessionTickets bool          // default: false
-}
+`runtime.max_workers` and `runtime.rps` are the process-wide traffic caps, loaded
+from `FFUUZZ_MAX_WORKERS` and `FFUUZZ_GLOBAL_RPS`. The saved editor exposes them
+under `runtime`, with the same validation and startup provenance. Campaign limits
+remain additional per-campaign settings. Legacy `workers`/`rps` and
+`FFUUZZ_WORKERS`/`FFUUZZ_RPS` retain their previous read/write compatibility, but
+do not control execution; the UI does not present them as performance controls.
 
-type CertCacheConfig struct {
-    MaxEntries int    // default: 1000
-    MemoryOnly bool   // default: false
-    CertDir    string // default: "certs"
-}
+## Editor service
 
-type LLMConfig struct {
-    Enabled   bool          // default: false
-    Provider  string        // "anthropic" or "openai"
-    APIKey    string        `json:"-"` // never serialized
-    BaseURL   string        // optional override for API-compatible proxies
-    Model     string        // provider-specific model name
-    MaxTokens int           // default: 4096
-    Timeout   time.Duration // default: 30s
-}
-```
+The CLI constructs `settings.New(path, startupConfig)` and injects it into the API. The service provides:
 
-## Public API
+- `Read(ctx)`: saved literal strings plus defaults; it does not expand references against process secrets. Database connection strings and model API keys are masked. Sending the mask retains the saved secret; an explicit empty value clears it.
+- `Save(ctx, update)`: partial updates with independent omission/empty/false semantics, validation of supplied fields and the resulting file, serialized read/modify/write, private temporary-file publication and atomic replacement. Edits operate on complete logical assignments, including quoted multiline values and `=`/`:` delimiters. A setting-looking line inside an unrelated quoted value remains data. Unrelated parsed values are checked before publication. Existing comments, literal strings and a user-selected symlink are preserved. Cancellation is checked before work, after acquiring the editor lock and before replacement.
+- `Runtime(ctx)`: an immutable copy of effective startup values and their provenance, separately from the file editor. Database credentials, model keys, control tokens and known secret values expanded into normally public fields are masked.
 
-### `DefaultConfig() *Config`
+Saved listener validation uses `config.ParseSavedSettings` and the same TLS
+policy as startup. A non-loopback API requires both TLS paths, and a partial
+pair is invalid even on loopback. Environment values inherited before dotenv
+loading (including explicit empty values) and explicit TLS flags retain their
+precedence. Values loaded from the old file are not mistaken for inherited
+overrides when the file is edited. Private listener values remain absent from
+the editable response. Saving performs no certificate/key reads; startup still
+loads and verifies the configured pair. File existence at a later restart is
+not guaranteed by a successful save. Rejected updates leave the file unchanged.
+The native host's `runtime` API-listener policy remains authoritative during
+validation: its loopback address, token, origins and cleared TLS pair are copied
+from the startup snapshot instead of re-enabling external-server profile values.
+This does not exempt a managed non-loopback listener from the shared TLS policy.
 
-Returns a `Config` populated with safe local-development defaults. Called once as the base layer before env/flag overrides.
+The settings UI warns before leaving a changed form or unloading its document;
+section/hash navigation retains the shared draft. It never stores replacement
+secrets in browser storage. A blank model-key input retains the saved key. A
+separate reversible removal action stages an explicit `llm.api_key=""` patch for
+Save, without touching the running process or environment/CLI overrides.
 
-### `Load(args []string) (*Config, error)`
+`GET /api/v1/config` and `PUT /api/v1/config` retain the editor's existing wire forms. `GET /api/v1/config/runtime` provides effective values, source (`default`, `file`, `environment`, `flag` or `runtime`), fallback/redaction flags and the policy that saved changes require restart. It does not claim that every saved edit will win against environment or flag overrides after restart.
 
-Loads configuration in priority order:
+## Autopilot availability
 
-1. `DefaultConfig()` — baseline defaults
-2. `.env` file (via internal `loadDotEnv()`, non-fatal if missing). Supports `${VAR}`/`$VAR` expansion against (a) the OS environment of the running process and (b) variables defined earlier within the same `.env` file.
-3. Environment variables — each `FFUUZZ_*` variable overrides the corresponding field
-4. CLI flags — parsed from `args` (passed as `os.Args[2:]` from the `serve` subcommand)
+`Config.AutopilotEnabled` defaults to `true`. Disable the Autopilot workspace with `FFUUZZ_AUTOPILOT_ENABLED=false` or `-autopilot-enabled=false` at startup. Environment and flag precedence follow the same rules as other catalogued settings. `GET /api/v1/config/runtime` exposes the effective boolean string and provenance as `fields.autopilot_enabled`. This setting is read-only in the configuration editor and requires a process restart.
 
-Returns `nil` only on `flag.FlagSet.Parse` failure. All env var parsing errors are non-fatal warnings to stderr.
+With the feature disabled, every valid autopilot route returns `503 AUTOPILOT_UNAVAILABLE`; no public task command can reach model or target dispatch. Startup still constructs task services and reconciles old task ownership/resources before listeners start, and shutdown still drains them. All manual campaigns, recording, replay and analysis capabilities keep their existing admission. Enabling the feature does not select inputs, expand permissions, start tasks or resume old work.
 
-## Configuration Catalog
+## Model connections
 
-### Environment Variables (22 total)
+The current built-in transport uses the OpenAI-compatible protocol for local or cloud servers, with configurable endpoint, model, timeout, output/context limits and structured-response dialect. LM Studio is the default local connection. Server-owned named profiles may select another configured connection; credentials are resolved on the server and omitted from ordinary config serialization. Unsupported provider names and unsafe endpoints fail validation. The provider registry owns selection and availability; application handlers do not create providers from request-supplied URLs.
 
-| Variable                             | Type               | Default          | Description                    |
-| ------------------------------------ | ------------------ | ---------------- | ------------------------------ |
-| `FFUUZZ_API_ADDRESS`                 | string             | `:8081`          | Control API listen address     |
-| `FFUUZZ_PROXY_ADDRESS`               | string             | `:8080`          | MITM proxy listen address      |
-| `FFUUZZ_DATABASE_URI`                | string             | `postgres://...` | PostgreSQL connection URI      |
-| `FFUUZZ_ARTIFACT_DIR`                | string             | `./artifacts`    | Artifact storage directory     |
-| `FFUUZZ_REQ_TIMEOUT`                 | duration           | `3s`             | Timeout per replayed request   |
-| `FFUUZZ_SHUTDOWN_TIMEOUT`            | duration           | `30s`            | Graceful shutdown timeout      |
-| `FFUUZZ_WORKERS`                     | int                | `8`              | Number of fuzz workers         |
-| `FFUUZZ_RPS`                         | int                | `50`             | Max requests per second        |
-| `FFUUZZ_MAX_BODY_BYTES`              | int                | `65536`          | Max request/response body size |
-| `FFUUZZ_TLS_SKIP_VERIFY`             | bool               | `true`           | Skip upstream TLS verification |
-| `FFUUZZ_TLS_MIN_VERSION`             | `"1.2"` or `"1.3"` | —                | Minimum TLS version            |
-| `FFUUZZ_TLS_HANDSHAKE_TIMEOUT`       | duration           | `10s`            | TLS handshake timeout          |
-| `FFUUZZ_TLS_DISABLE_SESSION_TICKETS` | bool               | `false`          | Disable TLS session tickets    |
-| `FFUUZZ_CERT_CACHE_MAX_ENTRIES`      | int                | `1000`           | LRU cache max certificates     |
-| `FFUUZZ_CERT_MEMORY_ONLY`            | bool               | `false`          | Keep certs in memory only      |
-| `FFUUZZ_CERT_CACHE_DIR`              | string             | `certs`          | Certificate storage directory  |
-| `FFUUZZ_LLM_ENABLED`                 | bool               | `false`          | Enable LLM-assisted triage     |
-| `FFUUZZ_LLM_PROVIDER`                | string             | —                | `"anthropic"` or `"openai"`    |
-| `FFUUZZ_LLM_API_KEY`                 | string             | —                | Provider API key               |
-| `FFUUZZ_LLM_BASE_URL`                | string             | —                | Optional API base URL override |
-| `FFUUZZ_LLM_MODEL`                   | string             | —                | Model name (provider-specific) |
-| `FFUUZZ_LLM_MAX_TOKENS`              | int                | `4096`           | Max response tokens            |
-| `FFUUZZ_LLM_TIMEOUT`                 | duration           | `30s`            | LLM request timeout            |
+`LLMConfig.ContextTokens` defaults to 8192. Set `FFUUZZ_LLM_CONTEXT_TOKENS`,
+`-llm-context-tokens`, or a named profile's `context_tokens` to match the model's
+loaded server context. The active range is 1..2,000,000, strictly greater than
+the resolved maximum output tokens. An invalid explicit startup value fails;
+it cannot silently fall back to a larger assumed context. Omitted named-profile
+values resolve to 8192; explicit zero, null and invalid values fail validation.
 
-### CLI Flags (13 total)
-
-| Flag                | Shorthand | Default        | Description                                |
-| ------------------- | --------- | -------------- | ------------------------------------------ |
-| `-a`                | `"a"`     | `:8081`        | Control API listen address                 |
-| `-p`                | `"p"`     | `:8080`        | MITM proxy listen address                  |
-| `-d`                | `"d"`     | PostgreSQL URI | PostgreSQL connection URI                  |
-| `-o`                | `"o"`     | `./artifacts`  | Artifact storage directory                 |
-| `-cert-dir`         | —         | `certs`        | Certificate directory                      |
-| `-max-body`         | —         | `65536`        | Max body bytes to record                   |
-| `-cert-cache-size`  | —         | `1000`         | Certificate LRU cache max entries          |
-| `-cert-memory-only` | —         | `false`        | Keep certs in memory only                  |
-| `-tls-no-tickets`   | —         | `false`        | Disable TLS session tickets                |
-| `-tls-skip-verify`  | —         | `true`         | Skip upstream TLS verification             |
-| `-llm-enabled`      | —         | `false`        | Enable LLM-assisted triage                 |
-| `-llm-provider`     | —         | —              | LLM provider (`"anthropic"` or `"openai"`) |
-| `-llm-model`        | —         | —              | LLM model name                             |
-
-## Loading Priority Chain
-
-```
-CLI flags  >  env vars  >  .env file  >  DefaultConfig()
-(highest)                                          (lowest)
-```
-
-- `.env` file is loaded via the internal `loadDotEnv()` wrapper which does NOT override already-set environment variables (real env takes precedence over `.env`).
-- `${VAR}` and `$VAR` references in `.env` values are resolved against the OS environment first, then against earlier in-file definitions. The wrapper exists because `godotenv@v1.5.1`'s built-in expansion only consults in-file variables and silently produces empty strings for OS-env references (e.g. `FFUUZZ_LLM_API_KEY=${OPENAI_API_KEY}`).
-- All `FFUUZZ_*` env var reads use `os.Getenv()` which sees both real env and `.env`-loaded values.
-- CLI flags are parsed after env, so they always win.
-- The `LLMConfig.APIKey` field has `json:"-"` — it is never serialized to logs or JSON output.
-
-## Invariants
-
-- `Load()` returns `nil` only on `flag.FlagSet.Parse` failure (bad flag syntax). All other errors are warnings to stderr.
-- Invalid env var values are logged as warnings and silently use the default. The application never fails to start due to a misconfigured env var.
-- `FFUUZZ_WORKERS` and `FFUUZZ_RPS` must be > 0 to override defaults. Zero values are ignored.
-- `FFUUZZ_TLS_MIN_VERSION` only accepts `"1.2"` or `"1.3"`. Any other value is ignored with a warning.
-- The config package is read-once at startup. No other package reads config after `Load()` returns.
-
-## Configuration API
-
-The `.env` file is readable and writable at runtime via two REST endpoints in `internal/api/config.go`. These endpoints modify the file on disk but do **not** reload the in-memory configuration or restart any service — changes take effect on next server restart.
-
-### `GET /api/v1/config`
-
-Returns the current configuration as JSON. Values are read from the `.env` file via `godotenv.Parse()`; missing keys fall back to `DefaultConfig()`.
-
-| Serialization difference | Reason |
-| --- | --- |
-| Durations are strings (`"3s"`) | `.env` stores durations as text, not `time.Duration` |
-| `TLS.MinVersion` is `"1.2"` or `"1.3"` | `.env` uses string version labels, not `uint16` constants |
-| `LLM.APIKey` is masked (`"••••••••"`) | Keys are never exposed over the API |
-
-### `PUT /api/v1/config`
-
-Accepts a partial JSON body (all fields optional via pointers). Validates each provided field, then updates the `.env` file line-by-line.
-
-| Validation rule | Fields |
-| --- | --- |
-| Valid Go duration format | `req_timeout`, `shutdown_timeout`, `tls.handshake_timeout`, `llm.timeout` |
-| Positive integer (> 0) | `workers`, `rps`, `max_body_bytes`, `cert_cache.max_entries`, `llm.max_tokens` |
-| Enum: `"1.2"` or `"1.3"` | `tls.min_version` |
-| Enum: `"anthropic"` or `"openai"` | `llm.provider` |
-
-On validation failure, returns `400 VALIDATION_FAILED` with a `fields` array of `{field, message}` objects.
-
-### `.env` File Preservation
-
-The PUT handler updates the `.env` file line-by-line (not rewrite) to preserve:
-- **Comments and section headers** — lines not matching `FFUUZZ_*` assignments pass through unchanged
-- **Variable expansion** — `${VAR}` and `$VAR` references (e.g. `FFUUZZ_LLM_API_KEY=${OPENAI_API_KEY}`) are preserved unless the user provides a new literal value
-- **Default commenting** — values that match the built-in default are written as commented lines (`#FFUUZZ_KEY=value`); non-default values are written as active lines (`FFUUZZ_KEY=value`)
-
-### API Key Masking Round-Trip
-
-The GET response returns `api_key: "••••••••"` when a key is set, `""` when unset. The PUT handler skips updating the key when it receives the masked sentinel — only a new literal value overwrites the existing key. The frontend password field starts empty; an omitted `api_key` field preserves the existing key.
-
-## Dependencies
-
-| Package                    | Used for                                                                                                                                     |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `flag`                     | CLI flag parsing via `flag.NewFlagSet("serve", ...)`                                                                                         |
-| `os`                       | `os.Getenv()` for env var reads, `os.Stderr` for warnings                                                                                    |
-| `github.com/joho/godotenv` | `.env` file parsing via `godotenv.Parse()` (raw content is pre-expanded with `os.Expand` before parsing — see `loadDotEnv()` in `config.go`) |
-| `crypto/tls`               | `tls.VersionTLS12`, `tls.VersionTLS13` constants                                                                                             |
+The saved editor exposes `llm.context_tokens`; edits require restart and do not
+change the effective runtime value or resize/reload an external model server. This is an
+operator-configured limit, not automatic confirmation of a model-card maximum
+or loaded server capability. Configuration and construction make no discovery
+request or inference call. Each backend's frozen limit supplies both the native
+Planner/child ContextWindow and the agent caller's local request preflight;
+generic host defaults cannot raise that configured limit.
 
 ## Related
 
-- [`llm-providers.md`](llm-providers.md) — LLM provider factory consumes `LLMConfig`
-- [`../architecture/security-model.md`](../architecture/security-model.md) — TLS config hardening details
-- [`../contracts/cli-infrastructure.md`](../contracts/cli-infrastructure.md) — wiring at startup
+- [`../architecture/layers.md`](../architecture/layers.md)
+- [`../contracts/api-engine.md`](../contracts/api-engine.md)
+- [`../contracts/control-api.openapi.json`](../contracts/control-api.openapi.json)
+
+
+### Native model context preflight
+
+`FFUUZZ_LLM_CONTEXT_PREFLIGHT` / `-llm-context-preflight` select `estimate`
+(default) or `llama_cpp` for native autopilot connections. Omitted/empty string
+resolves to estimate; literal `0`, case/whitespace variants and other nonempty
+values are invalid. Named `FFUUZZ_LLM_BACKENDS` entries use `context_preflight`;
+when omitted they independently default to estimate. The global value configures
+the default profile, not every named backend. Saved settings and runtime metadata
+expose the same field; saved edits require restart and leave active calls intact.
+
+Exact mode requires the reviewed selected llama.cpp API and loaded context to
+match configuration. It counts before inference admission, performs no startup
+network I/O, and stops when unsupported instead of silently using an estimate.
+Non-agent text workflows retain existing behavior. See
+[ADR-009](../decisions/009-native-context-preflight.md) for supported identity,
+timeout, accounting and reload limitations.
+
+
+### Local engine selection
+
+`FFUUZZ_LLM_MODE` / `llm.mode` selects legacy `external` or explicit `managed`.
+`FFUUZZ_LLM_MANAGED_MODEL` / `llm.managed_model` accepts only the reviewed Qwen
+catalog ID. These fields are also available in named backend declarations.
+Managed mode resolves context/output/timeout/preflight to the reviewed profile
+and records effective global values as runtime settings. Changing saved mode
+requires restart; a separate explicit preparation action registers existing
+verified weights or downloads them. The startup-only `FFUUZZ_LOCAL_MODEL_DIR`
+overrides the private OS user-cache location; it is not a model-supplied path.
+[Managed runtime](local-model-runtime.md) defines lifecycle and platform support.

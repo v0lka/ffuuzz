@@ -1,610 +1,245 @@
-# FFUZZ User Guide
-
-FFUZZ is a web application security testing tool that combines MITM proxy traffic recording with intelligent mutation-based fuzzing. It captures HTTP/HTTPS traffic, replays it with various mutations, and detects anomalies that may indicate security vulnerabilities.
-
-## Table of Contents
-
-- [Features](#features)
-- [Prerequisites](#prerequisites)
-- [Installation](#installation)
-- [Configuration](#configuration)
-- [Commands](#commands)
-- [Usage Workflow](#usage-workflow)
-- [Mutation Operators](#mutation-operators)
-- [Anomaly Detection](#anomaly-detection)
-- [REST API Reference](#rest-api-reference)
-- [Web Dashboard](#web-dashboard)
-- [Testing Target (GoVWA)](#testing-target-govwa)
-
-## Features
-
-- **MITM Proxy** -- Intercept and decrypt HTTPS traffic with automatic certificate management
-- **Traffic Recording** -- Capture complete request/response exchanges for later analysis
-- **Mutation Testing** -- Apply intelligent mutations to headers, query parameters, JSON bodies, and URL paths
-- **Anomaly Detection** -- Identify server errors, timeouts, latency regressions, and regex pattern matches
-- **Campaign Management** -- Organize fuzzing campaigns with configurable limits and strategies
-- **Finding Triage** -- Automatically confirm, reproduce, and minimize findings
-- **Web Dashboard** -- React-based UI for managing recordings, campaigns, and findings
-- **Diff Analysis** -- Compare responses to identify behavioral changes
-- **Real-time Streaming** -- Server-Sent Events (SSE) for live campaign statistics
-- **Prometheus Metrics** -- Export operational metrics at `/metrics`
-
-## Prerequisites
-
-- Go 1.25+
-- Node.js 20+ (for building the web UI from source)
-- PostgreSQL 16+ (or use Docker Compose)
-
-## Installation
-
-```bash
-# Clone the repository
-git clone <repository-url>
-cd ffuuzz
-
-# Start PostgreSQL
-docker-compose up -d postgres
-
-# Build the application (frontend + backend)
-make build
-
-# Run the server
-./ffuuzz serve
-```
-
-The application will be available at:
-
-| Service | Address                         |
-| ------- | ------------------------------- |
-| Proxy   | `http://localhost:8080`         |
-| Web UI  | `http://localhost:8081`         |
-| Health  | `http://localhost:8081/healthz` |
-| Metrics | `http://localhost:8081/metrics` |
-
-## Configuration
-
-FFUZZ configuration is loaded with the following priority (highest to lowest):
-
-1. CLI flags
-2. Environment variables
-3. `.env` file variables (supports `${VAR}` expansion)
-4. Built-in defaults
-
-### .env File
-
-The recommended way to configure FFUZZ is via a `.env` file in the working directory.
-Copy the example file and edit it:
-
-```bash
-cp .env.example .env
-```
-
-The `.env` file supports referencing other variables using `${VAR}` or `$VAR` syntax:
-
-```bash
-FFUUZZ_DATABASE_URI=postgres://${DB_USER}:${DB_PASS}@localhost:5432/ffuuzz
-```
-
-### Environment Variables
-
-| Variable                             | Default                                                          | Description                                       |
-| ------------------------------------ | ---------------------------------------------------------------- | ------------------------------------------------- |
-| `FFUUZZ_API_ADDRESS`                 | `:8081`                                                          | Control API listen address                        |
-| `FFUUZZ_PROXY_ADDRESS`               | `:8080`                                                          | MITM proxy listen address                         |
-| `FFUUZZ_DATABASE_URI`                | `postgres://ffuuzz:ffuuzz@localhost:5432/ffuuzz?sslmode=disable` | PostgreSQL connection URI                         |
-| `FFUUZZ_ARTIFACT_DIR`                | `./artifacts`                                                    | Artifact storage directory                        |
-| `FFUUZZ_WORKERS`                     | `8`                                                              | Number of fuzzing workers                         |
-| `FFUUZZ_RPS`                         | `50`                                                             | Requests per second limit                         |
-| `FFUUZZ_REQ_TIMEOUT`                 | `3s`                                                             | Per-request timeout (Go duration)                 |
-| `FFUUZZ_SHUTDOWN_TIMEOUT`            | `30s`                                                            | Graceful shutdown timeout                         |
-| `FFUUZZ_MAX_BODY_BYTES`              | `65536`                                                          | Max HTTP response body bytes to record            |
-| `FFUUZZ_TLS_SKIP_VERIFY`             | `true`                                                           | Skip TLS verification for upstream                |
-| `FFUUZZ_TLS_MIN_VERSION`             | `1.2`                                                            | Minimum TLS version (`1.2` or `1.3`)              |
-| `FFUUZZ_TLS_HANDSHAKE_TIMEOUT`       | `10s`                                                            | TLS handshake timeout (Go duration)               |
-| `FFUUZZ_TLS_DISABLE_SESSION_TICKETS` | `false`                                                          | Disable TLS session tickets                       |
-| `FFUUZZ_CERT_CACHE_MAX_ENTRIES`      | `1000`                                                           | Certificate LRU cache max entries                 |
-| `FFUUZZ_CERT_MEMORY_ONLY`            | `false`                                                          | Keep certs in memory only (no disk)               |
-| `FFUUZZ_CERT_CACHE_DIR`              | `certs`                                                          | Certificate storage directory                     |
-| `FFUUZZ_LLM_ENABLED`                 | `false`                                                          | Enable LLM-assisted triage                        |
-| `FFUUZZ_LLM_PROVIDER`                | (none)                                                           | LLM provider: `anthropic` or `openai`             |
-| `FFUUZZ_LLM_API_KEY`                 | (none)                                                           | API key for the LLM provider                      |
-| `FFUUZZ_LLM_BASE_URL`                | (none)                                                           | Custom LLM API base URL (for proxies/self-hosted) |
-| `FFUUZZ_LLM_MODEL`                   | (none)                                                           | LLM model name                                    |
-| `FFUUZZ_LLM_MAX_TOKENS`              | `4096`                                                           | Maximum tokens in LLM response                    |
-| `FFUUZZ_LLM_TIMEOUT`                 | `30s`                                                            | Timeout for each LLM API call                     |
-
-### CLI Flags (`serve` command)
-
-| Flag                | Default       | Description                                    |
-| ------------------- | ------------- | ---------------------------------------------- |
-| `-a`                | `:8081`       | Control API listen address                     |
-| `-p`                | `:8080`       | MITM proxy listen address                      |
-| `-d`                | (see env)     | PostgreSQL connection URI                      |
-| `-o`                | `./artifacts` | Artifact storage directory                     |
-| `-cert-dir`         | `certs`       | Certificate directory for CA and leaf certs    |
-| `-max-body`         | `65536`       | Max body bytes to record                       |
-| `-cert-cache-size`  | `1000`        | Certificate LRU cache max entries              |
-| `-cert-memory-only` | `false`       | Keep certs in memory only (no disk)            |
-| `-tls-no-tickets`   | `false`       | Disable TLS session tickets                    |
-| `-tls-skip-verify`  | `true`        | Skip TLS certificate verification for upstream |
-
-### Configuration Editor (Web UI)
-
-The Web UI provides a **Configuration** page (left sidebar) for editing the `.env` file directly from the browser. All `FFUUZZ_*` settings are displayed in a form grouped by category:
-
-| Category          | Fields                                                                                     |
-| ----------------- | ------------------------------------------------------------------------------------------ |
-| Server            | API address, proxy address, request timeout, shutdown timeout                              |
-| Database          | Database URI                                                                               |
-| Storage           | Artifact directory, max body bytes                                                         |
-| Performance       | Workers, RPS                                                                               |
-| TLS               | Skip verify, min version, handshake timeout, disable session tickets                       |
-| Certificate Cache | Max entries, memory only, cache directory                                                  |
-| LLM               | Enabled, provider, API key, base URL, model, max tokens, timeout                          |
-
-**Validation rules:**
-
-- Duration fields (`*_TIMEOUT`) require Go duration format (e.g., `30s`, `1m`)
-- Numeric fields (`WORKERS`, `RPS`, `MAX_BODY_BYTES`, etc.) must be positive integers
-- `TLS_MIN_VERSION` accepts `1.2` or `1.3`
-- `LLM_PROVIDER` accepts `anthropic` or `openai`
-
-Fields are validated on blur -- invalid values show a red border with an error message below the field. The API key field is masked; leave it blank to keep the current key, or enter a new value to replace it.
-
-**Save behavior:** clicking **Save** writes all changed values to the `.env` file. Values matching built-in defaults are written as commented lines; non-default values are written as active lines. Comments, section headers, and `${VAR}` expansion syntax in the `.env` file are preserved. Changes take effect on the next server restart -- the running service is not affected.
-
-## Commands
-
-### `ffuuzz serve`
-
-Run the full application: MITM proxy + Control API + fuzzing engine.
-
-```bash
-ffuuzz serve [flags]
-```
-
-This is the primary production command. It starts all components, connects to PostgreSQL, and serves the embedded web UI.
-
-### `ffuuzz proxy`
-
-Run the MITM proxy in standalone development mode. Traffic is recorded to a JSONL file instead of the database.
-
-```bash
-ffuuzz proxy -port 8080 -out log.jsonl
-```
-
-| Flag         | Default     | Description           |
-| ------------ | ----------- | --------------------- |
-| `-port`      | `8080`      | Port to listen on     |
-| `-out`       | `log.jsonl` | JSONL output file     |
-| `-cert-dir`  | `certs`     | Certificate directory |
-| `-maxbodykb` | `64`        | Max body KB to record |
-
-### `ffuuzz record`
-
-Analyze a previously recorded JSONL log file and print a JSON summary to stdout.
-
-```bash
-ffuuzz record -in log.jsonl
-```
-
-| Flag  | Default     | Description      |
-| ----- | ----------- | ---------------- |
-| `-in` | `log.jsonl` | JSONL input file |
-
-## Usage Workflow
-
-### 1. Capture Traffic
-
-Configure your browser or application to use the MITM proxy at `localhost:8080`.
-
-For HTTPS interception, install the CA certificate into your system or browser trust store. The CA certificate is generated at `certs/ca.pem` on first run.
-
-```
-# macOS: add to system keychain
-sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain certs/ca.pem
-
-# Linux: copy to trusted certificates
-sudo cp certs/ca.pem /usr/local/share/ca-certificates/ffuuzz-ca.crt
-sudo update-ca-certificates
-```
-
-Browse the target application normally -- FFUZZ will capture all traffic.
-
-### 2. Create a Fuzzing Campaign
-
-Use the Web UI at `http://localhost:8081` or the REST API:
-
-```bash
-curl -X POST http://localhost:8081/api/v1/campaigns \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "name": "My Campaign",
-    "recording_ids": ["<recording-id>"],
-    "config": {
-      "target": { "base_url": "http://target:8080" },
-      "limits": {
-        "workers": 4,
-        "rps": 20,
-        "max_tests": 1000,
-        "duration_sec": 300,
-        "req_timeout_ms": 3000
-      },
-      "mutations": {
-        "path_query": true,
-        "headers": true,
-        "json_body": true,
-        "params": true,
-        "sequence": false,
-        "intensity": 0.5
-      },
-      "anomaly": {
-        "detect_5xx": true,
-        "latency_multiplier": 3.0,
-        "regex_patterns": ["error", "exception", "stack trace"]
-      },
-      "triage": {
-        "confirm_runs": 3,
-        "enable_minimization": true
-      }
-    }
-  }'
-```
-
-**Campaign configuration fields:**
-
-| Section     | Field                 | Description                                                                           |
-| ----------- | --------------------- | ------------------------------------------------------------------------------------- |
-| `target`    | `base_url`            | Base URL of the target application. Auto-derived from the first recording if omitted. |
-| `limits`    | `workers`             | Number of concurrent fuzzing workers (must be > 0)                                    |
-| `limits`    | `rps`                 | Maximum requests per second (must be > 0)                                             |
-| `limits`    | `max_tests`           | Maximum number of test cases to run                                                   |
-| `limits`    | `duration_sec`        | Maximum campaign duration in seconds                                                  |
-| `limits`    | `req_timeout_ms`      | Per-request timeout in milliseconds (must be > 0)                                     |
-| `mutations` | `path_query`          | Enable path/query string mutations                                                    |
-| `mutations` | `headers`             | Enable header mutations                                                               |
-| `mutations` | `json_body`           | Enable JSON body mutations                                                            |
-| `mutations` | `params`              | Enable parameter mutations                                                            |
-| `mutations` | `sequence`            | Enable multi-exchange sequence mutations                                              |
-| `mutations` | `intensity`           | Mutation intensity from 0.0 (minimal) to 1.0 (aggressive)                             |
-| `anomaly`   | `detect_5xx`          | Detect HTTP 5xx server errors                                                         |
-| `anomaly`   | `latency_multiplier`  | Flag responses slower than baseline \* multiplier                                     |
-| `anomaly`   | `regex_patterns`      | Regex patterns to match against response bodies                                       |
-| `triage`    | `confirm_runs`        | Number of re-runs to confirm a finding                                                |
-| `triage`    | `enable_minimization` | Attempt to minimize mutation payload                                                  |
-
-At least one of `limits.duration_sec` or `limits.max_tests` must be greater than 0.
-
-**Editing a campaign:**
-
-Campaigns in `CREATED`, `STOPPED`, `FINISHED`, or `FAILED` state can be edited via the Web UI (click **Edit** on the campaign detail page) or the REST API:
-
-```bash
-curl -X POST http://localhost:8081/api/v1/campaigns/<id> \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "name": "Updated Campaign Name",
-    "recording_ids": ["<recording-id>"],
-    "config": { "limits": { "workers": 4, "rps": 20, "max_tests": 5000, "duration_sec": 0, "req_timeout_ms": 5000 } }
-  }'
-```
-
-All fields (`name`, `recording_ids`, `config`) are optional — only the fields you provide are updated. Active campaigns (`RUNNING`, `STARTING`, `STOPPING`) cannot be edited.
-
-### 3. Start the Campaign
-
-```bash
-curl -X POST http://localhost:8081/api/v1/campaigns/<id>/start
-```
-
-The engine will:
-
-- Load recording sessions as seeds
-- Replay each exchange with mutations applied
-- Detect anomalies based on the configured rules
-- Save findings with full request/response artifacts
-- Track real-time statistics
-
-### 4. Monitor Progress
-
-Stream real-time statistics via SSE:
-
-```bash
-curl -N http://localhost:8081/api/v1/campaigns/<id>/stream
-```
-
-Or poll the stats endpoint:
-
-```bash
-curl http://localhost:8081/api/v1/campaigns/<id>/stats
-```
-
-### 5. Stop the Campaign
-
-```bash
-curl -X POST http://localhost:8081/api/v1/campaigns/<id>/stop
-```
-
-Campaigns also stop automatically when `max_tests` or `duration_sec` limits are reached.
-
-### 6. Analyze Findings
-
-List findings for a campaign:
-
-```bash
-curl http://localhost:8081/api/v1/campaigns/<id>/findings
-```
-
-Filter by type and status:
-
-```bash
-curl 'http://localhost:8081/api/v1/findings?campaign_id=<id>&type=SERVER_ERROR&status=CONFIRMED'
-```
-
-Download the reproduction artifact:
-
-```bash
-curl http://localhost:8081/api/v1/findings/<finding-id>/artifact
-```
-
-Trigger reproduction to confirm a finding:
-
-```bash
-curl -X POST http://localhost:8081/api/v1/findings/<finding-id>/reproduce \
-  -H 'Content-Type: application/json' \
-  -d '{"runs": 5}'
-```
-
-## Mutation Operators
-
-FFUZZ applies the following mutation strategies to recorded HTTP exchanges:
-
-### Path/Query Mutations
-
-Inject security payloads into URL paths and query strings:
-
-- SQL injection (`' OR '1'='1`)
-- Path traversal (`../../../etc/passwd`)
-- Command injection
-- SSTI (`{{7*7}}`)
-- Log4Shell (`${jndi:ldap://...}`)
-
-### Header Mutations
-
-Mutate HTTP headers:
-
-- `Content-Type` confusion
-- `Authorization` tampering
-- Custom header injection
-- CRLF injection (`\r\nX-Injected: true`)
-
-### JSON Body Mutations
-
-Apply mutations to JSON request bodies:
-
-- Type confusion (string to number, null, boolean)
-- Boundary values (empty strings, extremely long strings)
-- Format string injections
-- Unicode edge cases (`\u0000`, `\uFFFD`)
-
-### Parameter Mutations
-
-Mutate URL query parameters:
-
-- Value replacement with fuzz strings
-- Parameter pollution
-- Type confusion
-
-### Sequence Mutations
-
-Mutate multi-exchange sequences:
-
-- Request reordering
-- Request duplication
-- Request omission
-
-### Primitive Mutations
-
-Low-level byte mutations:
-
-- Bit flips
-- Truncation
-- Boundary values
-
-**Mutation intensity** (0.0 - 1.0) controls how aggressively mutations are applied. Lower values produce minimal changes; higher values stack multiple mutations per request.
-
-## Anomaly Detection
-
-Findings are categorized into the following types:
-
-| Type                 | Description                                                                               |
-| -------------------- | ----------------------------------------------------------------------------------------- |
-| `TIMEOUT`            | Request exceeded the configured timeout (`req_timeout_ms`)                                |
-| `SERVER_ERROR`       | HTTP 5xx response received from the target                                                |
-| `LATENCY_REGRESSION` | Response time significantly higher than the baseline (controlled by `latency_multiplier`) |
-| `REGEX_MATCH`        | Response body matches one of the configured `regex_patterns`                              |
-
-### Finding Lifecycle
-
-1. **UNCONFIRMED** -- Initially detected anomaly
-2. **Reproduce** -- The triage system re-runs the request `confirm_runs` times
-3. **CONFIRMED** -- Anomaly reproduced consistently
-4. **Minimization** -- If enabled, the engine attempts to reduce the mutation to the minimal reproducing payload
-
-### Finding Details
-
-Each finding includes:
-
-- The HTTP method and endpoint
-- Mutation type and payload used
-- Baseline vs. observed latency (for latency regressions)
-- HTTP status code (for server errors)
-- Full request/response artifact for reproduction
-- Seed recording ID for traceability
-
-## REST API Reference
-
-Base URL: `http://localhost:8081/api/v1`
-
-All endpoints return JSON. Errors follow the format:
-
-```json
-{
-  "error": "ERROR_CODE",
-  "message": "Human-readable description",
-  "request_id": "uuid"
-}
-```
-
-### Configuration
-
-| Method | Path             | Description                                                    |
-| ------ | ---------------- | -------------------------------------------------------------- |
-| GET    | `/api/v1/config` | Get current configuration (API key is masked)                  |
-| PUT    | `/api/v1/config` | Update configuration values in the `.env` file (restart required) |
-
-**GET response:** Returns a JSON object with `server`, `database`, `storage`, `performance`, `tls`, `cert_cache`, and `llm` sections. Each field includes the current value (or the built-in default if not set in `.env`). The `llm.api_key` field is returned as a masked sentinel (`"••••••••"`) when a key is set.
-
-**PUT request body:** Same structure as the GET response. Only fields present in the request body are updated. Omit the `llm.api_key` field or leave it empty to keep the current key unchanged. Sending the masked sentinel value is ignored by the server.
-
-**PUT validation errors** return HTTP 422 with:
-
-```json
-{
-  "error": "VALIDATION_ERROR",
-  "message": "Invalid configuration",
-  "fields": [
-    {"field": "server.req_timeout", "message": "invalid Go duration format"}
-  ]
-}
-```
-
-### Health & Metrics
-
-| Method | Path       | Description                               |
-| ------ | ---------- | ----------------------------------------- |
-| GET    | `/healthz` | Health check (returns DB status, version) |
-| GET    | `/metrics` | Prometheus metrics                        |
-
-### Recordings
-
-| Method | Path                           | Description                                                             |
-| ------ | ------------------------------ | ----------------------------------------------------------------------- |
-| POST   | `/api/v1/recordings/import`    | Import recording sessions (JSON body)                                   |
-| GET    | `/api/v1/recordings`           | List recordings. Query: `limit`, `offset`, `host`, `path_prefix`        |
-| GET    | `/api/v1/recordings/tree`      | Get recordings as a hierarchical tree by origin/path                    |
-| GET    | `/api/v1/recordings/export`    | Export all recordings as JSON download. Query: `host`, `path_prefix`    |
-| GET    | `/api/v1/recordings/:id`       | Get a single recording. Query: `include_entries=true`, `max_body_bytes` |
-| DELETE | `/api/v1/recordings/:id`       | Delete a recording (fails if used by an active campaign)                |
-| DELETE | `/api/v1/recordings/by-prefix` | Bulk delete by origin. Query: `scheme`, `host`, `port`, `path_prefix`   |
-
-### Campaigns
-
-| Method | Path                               | Description                                                                       |
-| ------ | ---------------------------------- | --------------------------------------------------------------------------------- |
-| POST   | `/api/v1/campaigns`                | Create a new campaign                                                             |
-| GET    | `/api/v1/campaigns`                | List campaigns. Query: `status`, `limit`, `offset`                                |
-| GET    | `/api/v1/campaigns/:id`            | Get campaign details                                                              |
-| GET    | `/api/v1/campaigns/:id/stats`      | Get aggregated campaign statistics                                                |
-| GET    | `/api/v1/campaigns/:id/config`     | Get campaign configuration                                                        |
-| GET    | `/api/v1/campaigns/:id/findings`   | List findings for a campaign. Query: `type`, `status`, `since`, `limit`, `offset` |
-| GET    | `/api/v1/campaigns/:id/stream`     | SSE stream of real-time campaign statistics                                       |
-| POST   | `/api/v1/campaigns/:id/start`      | Start a campaign                                                                  |
-| POST   | `/api/v1/campaigns/:id/stop`       | Stop a running campaign                                                           |
-| POST   | `/api/v1/campaigns/:id/recordings` | Add recordings to a campaign by filter                                            |
-| POST   | `/api/v1/campaigns/:id`            | Update campaign name, recordings, or config                                       |
-| POST   | `/api/v1/campaigns/:id/analyze`    | Batch LLM-analyze all unconfirmed findings (async, 202 Accepted)                  |
-
-**Campaign statuses:** `CREATED`, `STARTING`, `RUNNING`, `STOPPING`, `STOPPED`, `FINISHED`, `FAILED`
-
-### Findings
-
-| Method | Path                             | Description                                                                           |
-| ------ | -------------------------------- | ------------------------------------------------------------------------------------- |
-| GET    | `/api/v1/findings`               | List all findings. Query: `campaign_id`, `type`, `status`, `since`, `limit`, `offset` |
-| GET    | `/api/v1/findings/:id`           | Get a single finding                                                                  |
-| GET    | `/api/v1/findings/:id/artifact`  | Download finding reproduction artifact (JSON)                                         |
-| POST   | `/api/v1/findings/:id/reproduce` | Enqueue finding for reproduction. Body: `{"runs": N}` (1-20, default 3)               |
-| POST   | `/api/v1/findings/:id/analyze`   | Run LLM analysis on a single finding (synchronous, returns LLMAnalysis JSON)          |
-
-### LLM-Assisted Triage
-
-When LLM is configured (`FFUUZZ_LLM_ENABLED=true` + provider settings), findings can be analyzed by an LLM for automated classification, severity assessment, exploitability analysis, and remediation recommendations.
-
-**Single finding analysis:**
-
-```bash
-curl -X POST http://localhost:8081/api/v1/findings/<finding-id>/analyze
-```
-
-Returns an `LLMAnalysis` object with `classification`, `severity`, `confidence`, `exploitability`, `remediation`, `description`, and `analyzed_at`.
-
-**Campaign batch analysis:**
-
-```bash
-curl -X POST http://localhost:8081/api/v1/campaigns/<campaign-id>/analyze
-```
-
-Returns 202 Accepted immediately and processes all unconfirmed findings in a background goroutine (10-minute timeout). Results are persisted to each finding's `llm_analysis` field. Track progress by polling `GET /api/v1/campaigns/:id/findings?status=UNCONFIRMED` and counting findings with `llm_analysis` set.
-
-In the Web UI, use the **Analyze with LLM** button on finding detail pages and **Batch LLM analyze** on campaign detail pages (with a non-modal progress bar).
-
-### Pagination
-
-All list endpoints support `limit` (default 50) and `offset` (default 0) query parameters.
-
-### Filtering by Time
-
-Endpoints that accept a `since` parameter expect an RFC 3339 timestamp:
-
-```
-?since=2025-01-15T10:30:00Z
-```
-
-## Web Dashboard
-
-The web UI is available at `http://localhost:8081/ui/`. It provides:
-
-- **Recordings view** -- Browse captured traffic organized by origin and path
-- **Campaign management** -- Create, start, stop, and monitor fuzzing campaigns
-- **Findings browser** -- Filter and inspect findings by type and status
-- **Real-time stats** -- Live campaign progress via SSE
-- **Artifact viewer** -- Inspect full request/response payloads for reproduction
-- **LLM-assisted triage** -- On-demand single-finding and batch LLM analysis with progress tracking via the UI
-- **Configuration editor** -- Edit `.env` file settings from the browser with inline validation (changes take effect on restart)
-
-## Testing Target (GoVWA)
-
-For testing purposes, you can use [GoVWA](https://github.com/0c34/govwa) (Go Vulnerable Web Application), a deliberately vulnerable web application designed for learning web application security testing.
-
-> **Warning**: GoVWA is intentionally vulnerable. Only run it in isolated local environments.
-
-### Starting GoVWA
-
-Add GoVWA services to your Docker Compose setup and run:
-
-```bash
-docker-compose up -d --build
-```
-
-This starts:
-
-| Service     | Port   |
-| ----------- | ------ |
-| PostgreSQL  | `5432` |
-| GoVWA       | `8888` |
-| GoVWA MySQL | `3307` |
-
-### GoVWA Credentials
-
-| Username | Password   |
-| -------- | ---------- |
-| admin    | govwaadmin |
-| user1    | govwauser1 |
-
-### Using GoVWA with FFUZZ
-
-1. Configure your browser to use the FFUZZ proxy at `localhost:8080`
-2. Navigate to `http://localhost:8888` and log in
-3. Browse GoVWA features -- FFUZZ will capture all traffic
-4. Create a fuzzing campaign targeting `http://localhost:8888`
+# FFUUZZ User Guide
+
+- [Start and configure](#start-and-configure)
+- [Collect HTTP traffic](#collect-http-traffic)
+- [Run a campaign](#run-a-campaign)
+- [Inspect findings](#inspect-findings)
+- [Batch LLM analysis](#batch-llm-analysis)
+- [Local AI](#local-ai)
+- [Autopilot](#autopilot)
+- [CLI and API reference](#cli-and-api-reference)
+
+## Start and configure
+
+Open the packaged FFUUZZ app on Apple Silicon macOS 14 or later. It starts its
+own local PostgreSQL and opens the workspace. For a source build, follow the
+[README quick start](../README.md#quick-start) and open
+`http://localhost:8081/ui/` with the default settings.
+
+Opening the app again returns to its current window. To launch with an explicit
+`--profile-dir`, close the running FFUUZZ first. If another instance is found,
+the new launch explains this and exits after you dismiss the message; it does
+not switch the running workspace to a different profile.
+
+Use **Settings** to edit supported settings. Save and restart to apply
+startup settings. If a saved value differs from the running value, check whether
+an environment variable or CLI flag overrides it. See the
+[configuration reference](../specs/infrastructure/config.md) and
+[.env example](../.env.example) for individual options.
+
+The header's status control shows activity observed in open workspaces. Open it
+for activity links and server connection information. **No activity observed**
+means that this view has no reported activity; other background work may still
+be running. Connection or update failures remain explicit.
+
+## Collect HTTP traffic
+
+Use **Traffic capture** in the HTTP header to choose a collection method. All four
+methods stay visible; the selected workspace has a soft plum accent. Collect and
+test traffic only from targets you are authorized to test.
+
+- **Test browser.** Select **Browser**.
+  Enter the target URL and allowed origins, then choose **Open browser and start
+  recording**. On supported macOS systems, FFUUZZ opens an isolated profile in
+  an installed Google Chrome. Browse the target and perform the actions you
+  want to record. Choose **Stop recording and close browser** in FFUUZZ and
+  wait for saving to finish. When recording HTTPS, Chrome may warn about the
+  startup flag that lets the temporary profile accept the capture proxy's
+  certificates. System proxy and CA settings do not need to change.
+  See [browser capture](../specs/domains/manual-browser-capture.md).
+- **Crawling.** Select **Crawl**.
+  Set the target URL, allowed scope and request limits, then choose **Start
+  crawl**. Use HTTP mode for ordinary links and browser mode for JavaScript-driven
+  pages. On macOS, automatic detection accepts installed Google Chrome only after
+  checking its publisher signature and compatibility. To use your own trusted
+  Chrome/Chromium, set `FFUUZZ_CHROME_PATH` to its absolute executable path before
+  startup; its publisher is not verified. Other platforms retain Chrome/Chromium
+  detection through `PATH`, also without publisher verification. The override
+  applies to crawling; manual browser capture still requires verified Chrome.
+  Follow the crawl status and open its saved recordings. See
+  [crawl behavior](../specs/contracts/api-engine.md#crawl-acceptance).
+- **HAR or OpenAPI import.** Select **Import**, then **Choose file**. Choose a
+  HAR to load requests captured elsewhere, or OpenAPI 3.0/3.1 or Swagger 2.0 to
+  generate request examples from an API description. HAR requests are imported
+  as independent examples. For OpenAPI, use **Base URL override** if the spec
+  points to another environment. Generated responses are examples. The campaign
+  measures a fresh baseline against the target. Review the source file for
+  credentials before importing or sharing it. Selecting the file detects its
+  format; **Import** submits it. The result shows imported, skipped,
+  failed and filtered counts and stays visible until an explicit reset.
+- **Main proxy.** Select **Proxy**. Point your test client at `127.0.0.1:8080` with the default
+  server settings. For HTTPS interception, trust the instance's public CA
+  certificate in the test client, typically `certs/ca.pem` for a source install
+  with disk certificates. See [certificate generation](../specs/architecture/security-model.md#root-ca-and-certificate-generation).
+
+The saved requests appear in **Saved requests**, available in the header and
+from each collection workspace. Choose **Autopilot** to define a task, select
+inputs and scope, and approve its plan; choose **Set up a campaign** to configure a
+campaign yourself. Opening either mode does not start testing. Independent requests
+are tested separately. Use a scenario only when its requests form a deliberate,
+ordered sequence. If an older recording has an unspecified purpose, select its
+purpose before starting a campaign.
+
+## Run a campaign
+
+1. From **Saved requests**, choose **Set up a campaign** and select the saved inputs. Confirm the target, limits and mutation and detection settings in the wizard.
+2. Create the campaign, or select **Create and Start** to begin after creation. Watch progress in **Execution** and review earlier runs in **Runs**.
+3. Use **Stop** to request cancellation. Wait for the current run's status to settle before treating it as stopped.
+
+The recording picker in campaign setup and Autopilot searches the currently
+loaded recordings by ID, host, path or source. Its counts show that scope; use
+**Load more recordings** to extend it. Filtering keeps previously selected
+recordings selected, including choices hidden by the current search.
+
+In the campaign wizard, return to an already visited step or use an **Edit**
+button in Review to change its settings. A change invalidates the old review;
+FFUUZZ validates the configuration again before creation. Navigating to another
+page in FFUUZZ asks for confirmation before discarding an edited draft.
+Leaving an already submitted command does not cancel its server-side work or
+change the identity used to check/retry it.
+
+The saved campaign editor also asks before navigating away with an edited draft.
+Moving between its sections keeps your changes. Leaving does not cancel a save already
+sent to the server. If that save finishes while the confirmation is open, you
+still choose whether to stay or leave; further edits after staying are protected
+again.
+
+Draft warnings cover navigation within FFUUZZ and browser refresh or page
+closure where the browser supports them. Drafts are held in memory and are not
+autosaved. Save needed edits before reloading or quitting the macOS app; do not
+rely on a draft prompt when closing the app.
+
+See the [mutation operators](../specs/domains/fuzzing-engine/mutate.md),
+[anomaly detectors](../specs/domains/anomaly-detection.md) and
+[campaign controls](../specs/contracts/api-engine.md#commands-and-observations)
+for the detailed rules and settings.
+
+## Inspect findings
+
+Open **Findings**, filter by type or status, and select a finding to see the
+request, observed behavior and available evidence. Use **Reproduce (3 runs)**
+when available to check whether the behavior repeats. A confirmed finding means
+the tool reproduced the observation. Review its evidence to assess impact.
+
+Global and campaign finding lists can also filter by severity, latest human
+review and human priority. These filters apply to the complete saved set before
+pagination. **Not reviewed** differs from an explicit **Unknown** review;
+priority **0** is the lowest assigned priority, while **Not assigned** includes
+unreviewed findings. Returning from a finding restores the list's filters and
+page. The campaign Timeline retains its own page and shows all campaign findings
+independently of the retained table filters.
+
+The finding card shows formal confirmation, manual reproduction and the latest
+human review separately. The evidence summary distinguishes measured live
+controls/candidates from historical responses and unavailable trials. Expand
+**Technical source and capture details** for schemas, original sources and
+capture data. Missing controls and other evidence limitations stay visible.
+
+An edited human-review draft asks for confirmation before navigating away from
+the finding. Switching its workspace tabs preserves the draft without a warning. Leaving
+does not cancel a review request already sent; check the saved review history
+when its response is uncertain. Drafts remain in memory rather than browser storage.
+
+### Export findings and campaign reports
+
+**Export findings** downloads up to 50 matching findings per file. Each batch
+reads the current saved selection; separate batches are not one immutable
+snapshot. Changing the filters closes the previous export session. Start a new
+export explicitly to download the new selection from its first batch.
+
+**Export report** on an HTTP or gRPC campaign downloads one complete snapshot
+of the selected sections. Campaign reports also support PDF.
+
+While a report is being prepared, **Cancel export**, Escape or the dialog
+backdrop cancels the pending export request and closes the dialog. This does
+not stop a campaign or model task. Once the file reaches the browser's save or
+download controls, use those controls to cancel saving it. Report options stay
+available when the dialog is temporarily hidden for API authentication or a
+campaign refresh; access changes still require fresh consent for raw artifacts.
+
+## Batch LLM analysis
+
+1. Configure [Local AI](#local-ai). On an HTTP campaign, open **Analysis**,
+   choose **Batch jobs** if the view switcher is shown, then select
+   **Batch LLM analyze**.
+2. Use **Missing assessments only** to fill gaps or **Reanalyze selected findings**
+   to request fresh model calls. Leaving **Finding IDs** blank selects eligible
+   `UNCONFIRMED` findings. Enter IDs to select specific findings from this
+   campaign, including other formal statuses. For **Reanalyze selected findings**,
+   check the confirmation for new model calls before submitting.
+3. Select **Create analysis job**. Follow progress, counts and item results in
+   **Batch analysis jobs**. Reopen a saved job after leaving the page. Cancel an
+   active job from its detail, or use **Retry unsuccessful items** on a finished
+   job to create a separate retry.
+
+If a submission response is lost, check saved jobs before starting a new
+submission. API clients can use the [API submission details](#batch-llm-analysis-for-api-clients).
+
+## Local AI
+
+Open **Settings → Models**. On Apple Silicon macOS, select **Enable AI** and choose
+**FFUUZZ engine (recommended)** and the listed Qwen model. Save and restart to
+activate the profile. In **Models**, select an existing verified GGUF or choose
+to download the reviewed assets. A prepared model loads when an AI action needs it.
+
+For **External server**, supply a local or cloud OpenAI-compatible endpoint
+and the exact model name. Start and manage a local server separately;
+for a cloud provider, configure its API credentials. See the
+[managed model guide](../specs/infrastructure/local-model-runtime.md) and
+[advanced context settings](../specs/infrastructure/llm-providers.md#exact-native-context-preflight-and-bounded-terminal-reads).
+
+## Autopilot
+
+The Autopilot workspace is enabled by default. Use **Set up AI connection**
+if you need to prepare a model. To turn off the workspace, set
+`FFUUZZ_AUTOPILOT_ENABLED=false` in the server environment or `.env` and restart,
+or start with `ffuuzz serve -autopilot-enabled=false`.
+
+1. Open **Autopilot**, enter a **Task goal**, choose a **Model profile** and
+   **Planning mode**, and review the budgets.
+2. Choose **Create task**, then continue on the created task's card.
+3. In **Inputs, scope and permissions**, select saved recordings and define the
+   allowed origins, paths, methods and permissions for the intended work. Choose
+   **Save inputs and scope**.
+4. Choose **Prepare plan** and answer Planner's questions if requested.
+5. Review the saved plan, scope and budgets, then choose **Start approved plan**.
+   Unsaved scope edits are not included in that approval.
+
+**Saved-data analysis** limits Recon to selected saved inputs and grants no HTTP
+permissions. FFUUZZ prepares Reporter after analysis.
+
+Enter allowed and excluded path prefixes one per line. A comma is part of the
+path, so `/api/a,b` remains one prefix. HTTP methods can be separated by commas
+or line breaks.
+
+**Task team** shows one role portrait and a compact role list. Select a role to
+inspect its details; **Follow activity** returns to automatic focus. Selecting
+a role does not change the activity reported in the header or start work.
+
+Planner's **Idle** label means it has no observed active interaction; other
+roles may still be working. **Plan ready** describes a saved plan available
+for review before Start. A role's **Ready** label does not mean the whole task
+is complete. **Saved state** and **Saved: ...** identify retained observations
+whose current activity is not confirmed.
+
+If a role requests input, send answers to its questions. If prompted, confirm
+that continuing may repeat earlier HTTP checks or reproductions, then choose the
+button named for that role, such as **Continue Recon**.
+Use **Stop task** to request cancellation. Reloading the page observes
+the saved task. A server restart interrupts uncertain work and does not replay
+it automatically. See the [Autopilot guide](../specs/domains/autopilot.md).
+
+## CLI and API reference
+
+- `ffuuzz serve` starts the server, proxy and web UI. Run `ffuuzz serve -h` for current flags.
+- `ffuuzz proxy -port 8080 -out log.jsonl` runs a standalone recording proxy. `ffuuzz record -in log.jsonl` prints a JSON summary.
+- See the [Control API contract](../specs/contracts/control-api.openapi.json) for routes and schemas, or the [backup and restore guide](backup-restore.md) to preserve a workspace.
+
+### Batch LLM analysis for API clients
+
+Submit `POST /api/v1/campaigns/{id}/analyze` with an `Idempotency-Key` and a
+selection such as `{"mode":"missing"}`. HTTP `202` returns a job with `job_id`.
+Read `GET /api/v1/analysis-jobs/{job_id}` for status and counts and
+`GET /api/v1/analysis-jobs/{job_id}/items` for item results. If the submission
+response is lost, check saved jobs or retry with the original key and body.
+See the [Control API contract](../specs/contracts/control-api.openapi.json).

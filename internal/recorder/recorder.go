@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"os"
 	"strconv"
@@ -14,7 +15,8 @@ import (
 	"github.com/rs/zerolog"
 
 	"ffuuzz/internal/endpoint"
-	"ffuuzz/internal/metrics"
+	"ffuuzz/internal/httputil"
+	"ffuuzz/internal/logging"
 	"ffuuzz/internal/model"
 )
 
@@ -40,36 +42,62 @@ type Recorder interface {
 }
 
 type jsonl struct {
-	f     *os.File
-	mu    sync.Mutex
-	fsync bool
+	capture *captureTracker
+	f       *os.File
+	mu      sync.Mutex
+	limit   int64
 }
 
-func NewJSONL(path string) (Recorder, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+func NewJSONL(path string, limits ...int64) (Recorder, error) {
+	limit := int64(128 << 20)
+	if len(limits) > 0 && limits[0] > 0 {
+		limit = limits[0]
+	}
+	// Keep recorded traffic readable only by its owner.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	return &jsonl{f: f, fsync: false}, nil
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return &jsonl{f: f, limit: limit, capture: newCaptureTracker("jsonl")}, nil
 }
 
-func (j *jsonl) Record(tx *TxRecord) error {
+func (j *jsonl) Record(tx *TxRecord) (err error) {
+	j.capture.begin()
+	var reason model.CaptureFailureReason
+	defer func() { j.capture.finish(err, reason) }()
+	if tx == nil {
+		reason = model.CaptureInvalidRecord
+		return errors.New("record is required")
+	}
+
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
 	b, err := json.Marshal(tx)
 	if err != nil {
+		reason = model.CaptureInvalidRecord
 		return err
 	}
 	b = append(b, '\n')
 
-	if _, err := j.f.Write(b); err != nil {
-		return err
+	if j.f == nil {
+		return os.ErrClosed
 	}
-	if j.fsync {
-		if err := j.f.Sync(); err != nil {
+	if j.limit > 0 {
+		info, err := j.f.Stat()
+		if err != nil {
 			return err
 		}
+		if int64(len(b)) > j.limit-info.Size() {
+			return model.ErrStorageLimit
+		}
+	}
+	if _, err := j.f.Write(b); err != nil {
+		return err
 	}
 	return nil
 }
@@ -95,9 +123,15 @@ func TxRecordToExchange(tx TxRecord) model.Exchange {
 	u, _ := url.Parse(tx.URL) //nolint:errcheck // nil u is handled below
 	path := ""
 	query := ""
+	forceQuery := false
 	if u != nil {
-		path = u.Path
+		// Preserve escaped delimiters; the decoded path belongs only in the catalogue.
+		path = u.EscapedPath()
+		if path == "" {
+			path = "/"
+		}
 		query = u.RawQuery
+		forceQuery = u.ForceQuery
 	}
 
 	durationMs := int64(0)
@@ -113,6 +147,7 @@ func TxRecordToExchange(tx TxRecord) model.Exchange {
 			Method:        tx.Method,
 			Path:          path,
 			Query:         query,
+			ForceQuery:    forceQuery,
 			Headers:       tx.ReqHeaders,
 			BodyB64:       tx.ReqBody,
 			BodyTruncated: tx.ReqTrunc,
@@ -128,10 +163,7 @@ func TxRecordToExchange(tx TxRecord) model.Exchange {
 
 // ExchangeToTxRecord converts a model.Exchange back to a TxRecord.
 func ExchangeToTxRecord(ex model.Exchange, baseURL string) TxRecord {
-	fullURL := baseURL + ex.Request.Path
-	if ex.Request.Query != "" {
-		fullURL += "?" + ex.Request.Query
-	}
+	fullURL := httputil.RequestURL(baseURL, ex.Request.Path, ex.Request.Query, ex.Request.ForceQuery)
 	return TxRecord{
 		RequestID:   ex.RequestID,
 		Time:        ex.StartedAt,
@@ -148,7 +180,7 @@ func ExchangeToTxRecord(ex model.Exchange, baseURL string) TxRecord {
 	}
 }
 
-// RecordingInserter defines the interface for inserting recording sessions.
+// RecordingInserter atomically finds or appends sessions across concurrent callers.
 type RecordingInserter interface {
 	FindOrAppend(ctx context.Context, sess model.RecordingSession) (string, bool, error)
 }
@@ -158,10 +190,11 @@ type RecordingInserter interface {
 // When a Resolver is provided, paths are normalised before storage and
 // the resolver tracks cardinality for statistical collapse detection.
 type DBRecorder struct {
+	capture  *captureTracker
 	store    RecordingInserter
 	resolver *endpoint.Resolver
 	logger   zerolog.Logger
-	mu       sync.Mutex
+	slots    chan struct{}
 }
 
 // NewDBRecorder creates a recorder that writes directly to the database.
@@ -173,14 +206,46 @@ func NewDBRecorder(store RecordingInserter, resolver *endpoint.Resolver, logger 
 		store:    store,
 		resolver: resolver,
 		logger:   logger,
+		slots:    make(chan struct{}, 8),
+		capture:  newCaptureTracker("database"),
 	}
 }
 
 func (d *DBRecorder) Record(tx *TxRecord) error {
+	return d.record(context.Background(), tx)
+}
+
+// CaptureStatus exposes counts without HTTP payloads, URLs or storage errors.
+func (d *DBRecorder) CaptureStatus() model.CaptureStatus { return d.capture.snapshot() }
+func (j *jsonl) CaptureStatus() model.CaptureStatus      { return j.capture.snapshot() }
+
+func (d *DBRecorder) record(parent context.Context, tx *TxRecord) (err error) {
+	d.capture.begin()
+	var reason model.CaptureFailureReason
+	defer func() { d.capture.finish(err, reason) }()
+	if tx == nil {
+		reason = model.CaptureInvalidRecord
+		return errors.New("record is required")
+	}
+
+	// Include admission and database pool waits in the same bounded operation.
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	select {
+	case d.slots <- struct{}{}:
+		defer func() { <-d.slots }()
+	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			reason = model.CaptureAdmissionTimeout
+		}
+		return ctx.Err()
+	}
+
 	// Parse URL to extract target info
 	u, err := url.Parse(tx.URL)
 	if err != nil {
-		d.logger.Warn().Err(err).Str("url", tx.URL).Msg("failed to parse URL for recording")
+		reason = model.CaptureInvalidRecord
+		d.logger.Warn().Err(logging.ErrorForLog(err)).Str("url", logging.URLForLog(tx.URL)).Msg("failed to parse URL for recording")
 		return err
 	}
 
@@ -197,7 +262,7 @@ func (d *DBRecorder) Record(tx *TxRecord) error {
 	if u.Port() != "" {
 		port, err = strconv.Atoi(u.Port())
 		if err != nil {
-			d.logger.Warn().Err(err).Str("url", tx.URL).Str("port", u.Port()).Msg("failed to parse port from URL, using default")
+			d.logger.Warn().Err(logging.ErrorForLog(err)).Str("url", logging.URLForLog(tx.URL)).Str("port", u.Port()).Msg("failed to parse port from URL, using default")
 			port = 80
 		}
 	} else if scheme == "https" {
@@ -210,14 +275,11 @@ func (d *DBRecorder) Record(tx *TxRecord) error {
 
 	origin := endpoint.Origin{Scheme: scheme, Host: host, Port: port}
 
-	// Phase 2: statistical normalisation (trie-based, may trigger async merge).
-	if d.resolver != nil {
-		path = d.resolver.ObservePath(origin, path)
-	}
-
 	// Create session — ID is not set because FindOrAppend manages IDs
 	sess := model.RecordingSession{
 		SchemaVersion: 1,
+		Kind:          model.RecordingIndependent,
+		Source:        "proxy",
 		CreatedAt:     tx.Time,
 		Target: model.TargetInfo{
 			Scheme: scheme,
@@ -229,18 +291,20 @@ func (d *DBRecorder) Record(tx *TxRecord) error {
 		EntryCount: 1,
 	}
 
-	d.mu.Lock()
-	_, created, err := d.store.FindOrAppend(context.Background(), sess)
+	persist := func(path string) error {
+		sess.Target.Path = path
+		_, _, writeErr := d.store.FindOrAppend(ctx, sess)
+		return writeErr
+	}
+	if d.resolver != nil {
+		err = d.resolver.RecordPath(ctx, origin, path, persist)
+	} else {
+		err = persist(path)
+	}
 	if err != nil {
-		d.mu.Unlock()
 		d.logger.Error().Err(err).Str("request_id", tx.RequestID).Msg("failed to record exchange to database")
 		return err
 	}
-	if created {
-		metrics.CorpusSize.Inc()
-	}
-	d.mu.Unlock()
-
 	return nil
 }
 

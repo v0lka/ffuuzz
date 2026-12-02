@@ -1,0 +1,25 @@
+{
+  "provenance": {
+    "original_host_constraints_equality_unknown": true,
+    "host_message_content_truncated": true
+  },
+  "selected_snapshot_ref": "6a2fe243-b1e2-5e58-ab35-587b743bcb50",
+  "proposal_reference_fields": {
+    "version": 1,
+    "constraints_ref": "af82a572-5ecf-57eb-8613-df858f70a5e0",
+    "steps": [
+      {
+        "id": "b1c3d4f2-9e7a-4f5b-a8c6-1d3e2f4a5b6c",
+        "role": "recon",
+        "required": true,
+        "depends_on": [],
+        "input_sources": [
+          {
+            "kind": "snapshot",
+            "id": "d5de4921-70b5-48ab-9067-85c6a898ac3c"
+          }
+        ]
+      }
+    ]
+  }
+}

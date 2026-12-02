@@ -1,36 +1,30 @@
+import { decodeBodyText } from "@/utils/body";
+
 interface Props {
     bodyB64?: string;
     truncated?: boolean;
 }
 
 export function BodyViewer({ bodyB64, truncated }: Props) {
-    if (!bodyB64) {
-        return <span className="text-xs opacity-50">(empty body)</span>;
-    }
-
-    let decoded: string;
-    try {
-        decoded = atob(bodyB64);
-    } catch {
-        return <span className="text-xs opacity-50">(binary data)</span>;
-    }
-
-    // Try to pretty-print JSON
-    let display: string;
-    try {
-        display = JSON.stringify(JSON.parse(decoded), null, 2);
-    } catch {
-        display = decoded;
-    }
-
+    const decoded = bodyB64 === undefined ? undefined : decodeBodyText(bodyB64);
+    // Render captured text literally; JSON conversion would alter HTTP evidence.
     return (
         <div>
-            <pre className="bg-base-300 rounded-box p-3 text-xs overflow-x-auto max-h-64 overflow-y-auto">
-                <code>{display}</code>
-            </pre>
-            {truncated && (
-                <p className="text-xs text-warning mt-1">Body was truncated</p>
+            {!decoded ? (
+                <span className="text-xs opacity-50">(body unavailable)</span>
+            ) : decoded.state !== "text" ? (
+                <span className="text-xs opacity-50">
+                    {decoded.state === "binary" ? "(binary data)" : "(invalid body encoding)"}
+                </span>
+            ) : decoded.text === "" ? (
+                <span className="text-xs opacity-50">(empty body)</span>
+            ) : (
+                <pre className="bg-base-300 rounded-box p-3 text-xs overflow-x-auto max-h-64 overflow-y-auto">
+                    <code>{decoded.text}</code>
+                </pre>
             )}
+            {/* Capture truncation applies to every representation, including unavailable bytes. */}
+            {truncated && <p className="text-xs text-warning mt-1">Body was truncated</p>}
         </div>
     );
 }

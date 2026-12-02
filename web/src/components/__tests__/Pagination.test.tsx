@@ -7,9 +7,7 @@ import { Pagination } from "@/components/Pagination";
 // provide an initial route that starts with the basename.
 const ROUTE = { initialEntries: ["/ui"] };
 
-// ---------------------------------------------------------------------------
 // Pagination
-// ---------------------------------------------------------------------------
 describe("Pagination", () => {
     describe("page number", () => {
         it("renders Page 1 when offset=0, limit=20", () => {
@@ -106,6 +104,18 @@ describe("Pagination", () => {
     });
 
     describe("Next button", () => {
+        it("stops at an explicit maximum offset while preserving backwards navigation", async () => {
+            const onPageChange = vi.fn();
+            const view = render(<Pagination offset={999980} limit={20} maxOffset={1000000} hasMore onPageChange={onPageChange} />, ROUTE);
+            const user = userEvent.setup();
+            await user.click(screen.getByText("Next"));
+            expect(onPageChange).toHaveBeenLastCalledWith(1000000);
+            view.rerender(<Pagination offset={1000000} limit={20} maxOffset={1000000} hasMore onPageChange={onPageChange} />);
+            expect(screen.getByText("Next")).toBeDisabled();
+            await user.click(screen.getByText("Previous"));
+            expect(onPageChange).toHaveBeenLastCalledWith(999980);
+        });
+
         it("is disabled when hasMore is false", () => {
             render(
                 <Pagination

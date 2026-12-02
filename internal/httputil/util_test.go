@@ -66,6 +66,28 @@ func TestRemoveHopByHop(t *testing.T) {
 	}
 }
 
+// Multiple Connection lines can nominate mixed-case names beyond the fixed list.
+func TestRemoveHopByHopNominatedFields(t *testing.T) {
+	h := http.Header{}
+	h.Add("Connection", "keep-alive, X-First, ,")
+	h.Add("Connection", " x-sEcOnD\t, Connection")
+	h.Set("X-First", "private first hop")
+	h.Set("X-Second", "private second hop")
+	h.Set("Proxy-Authorization", "private proxy credentials")
+	h.Set("Proxy-Authenticate", "private proxy challenge")
+	h.Set("Authorization", "retained target credentials")
+	h.Set("Content-Type", "application/json")
+	RemoveHopByHop(h)
+	for _, field := range []string{"Connection", "X-First", "X-Second", "Proxy-Authorization", "Proxy-Authenticate"} {
+		if h.Get(field) != "" {
+			t.Fatal("hop-only field retained", field)
+		}
+	}
+	if h.Get("Authorization") != "retained target credentials" || h.Get("Content-Type") != "application/json" {
+		t.Fatal("end-to-end fields were removed")
+	}
+}
+
 func TestCopyHeaders(t *testing.T) {
 	src := http.Header{}
 	src.Set("Content-Type", "application/json")
@@ -185,23 +207,5 @@ func TestNewTeeReadCloser_Close(t *testing.T) {
 	trc := NewTeeReadCloser(original, lb)
 	if err := trc.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
-	}
-}
-
-func TestNewHTTPServer(t *testing.T) {
-	params := ServerParams{
-		Addr:              ":0",
-		Handler:           http.DefaultServeMux,
-		ReadHeaderTimeout: 5,
-		ReadTimeout:       10,
-		WriteTimeout:      10,
-		IdleTimeout:       30,
-	}
-	srv := NewHTTPServer(params)
-	if srv == nil {
-		t.Fatal("expected non-nil server")
-	}
-	if srv.Addr != ":0" {
-		t.Errorf("Addr = %q, want %q", srv.Addr, ":0")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math/rand"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -71,14 +72,17 @@ func TestURIMutator_NoQuery(t *testing.T) {
 }
 
 func TestURIMutator_LongValue(t *testing.T) {
-	m := &URIMutator{MaxURLLen: 100}
+	m := &URIMutator{MaxURLLen: 100, EnabledOps: []string{"long_value"}}
 	ex := makeEx("GET", "/api", "")
-	// Force longValue op (case 5)
+	// Exercise long_value itself across seeds, including its length budget.
 	for seed := int64(0); seed < 100; seed++ {
 		rng := newRNG(seed)
 		result := m.Mutate(ex, rng, 1.0)
 		if len(result.Operators) == 0 {
 			t.Error("expected operator")
+		}
+		if uriTargetLength(result.Exchange) > m.MaxURLLen || len(result.Exchange.Request.Path) <= len(ex.Request.Path) {
+			t.Fatal("long_value must grow the path within its URL budget")
 		}
 	}
 }
@@ -89,14 +93,17 @@ func TestHeaderMutator_AllOps(t *testing.T) {
 		rng := newRNG(seed)
 		ex := makeEx("GET", "/api", "")
 		result := m.Mutate(ex, rng, 1.0)
-		if len(result.Operators) == 0 {
-			t.Error("expected at least one operator")
+		if result.Status == MutationApplied && len(result.Changes) != 1 {
+			t.Error("applied header mutation needs one changed field")
+		}
+		if result.Status != MutationApplied && (len(result.Operators) != 0 || result.Reason == "") {
+			t.Error("unapplied header mutation needs a reason and no operator")
 		}
 	}
 }
 
 func TestHeaderMutator_NilHeaders(t *testing.T) {
-	m := &HeaderMutator{MaxHdrLen: 8192}
+	m := &HeaderMutator{MaxHdrLen: 8192, EnabledOps: []string{"add"}}
 	rng := newRNG(42)
 	ex := model.Exchange{
 		Request: model.RequestData{
@@ -114,7 +121,7 @@ func TestHeaderMutator_NilHeaders(t *testing.T) {
 func TestHeaderMutator_UserDict(t *testing.T) {
 	userDict := NewDictionary()
 	userDict.AddGlobal("X-Custom", []string{"val1", "val2"})
-	m := &HeaderMutator{MaxHdrLen: 8192, UserDict: userDict}
+	m := &HeaderMutator{MaxHdrLen: 8192, UserDict: userDict, EnabledOps: []string{"dict_substitute"}}
 	for seed := int64(0); seed < 50; seed++ {
 		rng := newRNG(seed)
 		ex := makeEx("GET", "/api", "")
@@ -126,7 +133,7 @@ func TestHeaderMutator_UserDict(t *testing.T) {
 }
 
 func TestHeaderMutator_EmptyHeaders(t *testing.T) {
-	m := &HeaderMutator{MaxHdrLen: 8192}
+	m := &HeaderMutator{MaxHdrLen: 8192, EnabledOps: []string{"add"}}
 	rng := newRNG(0)
 	ex := model.Exchange{
 		Request: model.RequestData{
@@ -167,8 +174,8 @@ func TestJSONMutator_EmptyBody(t *testing.T) {
 		},
 	}
 	result := m.Mutate(ex, rng, 1.0)
-	if result.Operators[0] != "json:noop" {
-		t.Errorf("expected json:noop, got %v", result.Operators)
+	if result.Status != MutationSkipped || result.Reason != "empty_body" || len(result.Operators) != 0 {
+		t.Errorf("expected empty body skip, got %+v", result)
 	}
 }
 
@@ -183,9 +190,8 @@ func TestJSONMutator_NonJSONContentType(t *testing.T) {
 		},
 	}
 	result := m.Mutate(ex, rng, 1.0)
-	// Should fallback to primitive mutation
-	if len(result.Operators) == 0 {
-		t.Error("expected operator")
+	if result.Status != MutationSkipped || result.Reason != "non_json_content_type" || result.Exchange.Request.BodyB64 != ex.Request.BodyB64 || len(result.Operators) != 0 {
+		t.Error("non-JSON input must be preserved without primitive fallback")
 	}
 }
 
@@ -196,8 +202,8 @@ func TestJSONMutator_ArrayBody(t *testing.T) {
 		rng := newRNG(seed)
 		ex := makeExWithBody("POST", "/api", body)
 		result := m.Mutate(ex, rng, 1.0)
-		if len(result.Operators) == 0 {
-			t.Error("expected operator")
+		if result.Status != MutationApplied && result.Status != MutationNoOp {
+			t.Errorf("expected applied or inapplicable operation, got %+v", result)
 		}
 	}
 }
@@ -230,18 +236,21 @@ func TestSeqMutator_AllOps(t *testing.T) {
 	for seed := int64(0); seed < 50; seed++ {
 		rng := newRNG(seed)
 		result := m.Mutate(exs, rng, 0.5)
-		if len(result.Operators) == 0 {
-			t.Error("expected operator")
+		if result.Status == MutationApplied && len(result.Operators) != 1 {
+			t.Error("applied sequence mutation needs an operator")
+		}
+		if result.Status != MutationApplied && (len(result.Operators) != 0 || result.Reason == "") {
+			t.Error("unapplied sequence mutation needs a reason")
 		}
 	}
 }
 
 func TestSeqMutator_SingleExchange(t *testing.T) {
-	m := &SeqMutator{}
+	m := &SeqMutator{EnabledOps: []string{"swap"}}
 	exs := []model.Exchange{makeEx("GET", "/a", "")}
 	rng := newRNG(42)
 	result := m.Mutate(exs, rng, 0.5)
-	if result.Operators[0] != "seq:noop" {
+	if result.Status != MutationSkipped || len(result.Operators) != 0 {
 		t.Errorf("expected seq:noop, got %v", result.Operators)
 	}
 	if len(result.Exchanges) != 1 {
@@ -256,7 +265,11 @@ func TestSeqDrop(t *testing.T) {
 		makeEx("PUT", "/c", ""),
 	}
 	rng := newRNG(42)
-	result := SeqDrop(exs, rng)
+	mutation := (&SeqMutator{EnabledOps: []string{"drop"}}).Mutate(exs, rng, 1)
+	result := mutation.Exchanges
+	if mutation.Status != MutationApplied || len(mutation.Changes) != 1 || len(mutation.Operators) != 1 || mutation.Operators[0] != "seq:drop" {
+		t.Fatal("missing mutation provenance", mutation)
+	}
 	if len(result) != 2 {
 		t.Fatalf("expected 2 exchanges after drop, got %d", len(result))
 	}
@@ -269,7 +282,11 @@ func TestSeqDrop(t *testing.T) {
 func TestSeqDrop_SingleExchange(t *testing.T) {
 	exs := []model.Exchange{makeEx("GET", "/a", "")}
 	rng := newRNG(42)
-	result := SeqDrop(exs, rng)
+	mutation := (&SeqMutator{EnabledOps: []string{"drop"}}).Mutate(exs, rng, 1)
+	result := mutation.Exchanges
+	if mutation.Status != MutationSkipped {
+		t.Fatal("inapplicable operator was not skipped", mutation)
+	}
 	if len(result) != 1 {
 		t.Fatalf("expected 1 exchange, got %d", len(result))
 	}
@@ -281,7 +298,11 @@ func TestSeqDuplicate(t *testing.T) {
 		makeEx("POST", "/b", ""),
 	}
 	rng := newRNG(42)
-	result := SeqDuplicate(exs, rng)
+	mutation := (&SeqMutator{EnabledOps: []string{"duplicate"}}).Mutate(exs, rng, 1)
+	result := mutation.Exchanges
+	if mutation.Status != MutationApplied || len(mutation.Changes) != 1 || len(mutation.Operators) != 1 || mutation.Operators[0] != "seq:duplicate" {
+		t.Fatal("missing mutation provenance", mutation)
+	}
 	if len(result) != 3 {
 		t.Fatalf("expected 3 exchanges after duplicate, got %d", len(result))
 	}
@@ -290,7 +311,11 @@ func TestSeqDuplicate(t *testing.T) {
 func TestSeqDuplicate_Empty(t *testing.T) {
 	var exs []model.Exchange
 	rng := newRNG(42)
-	result := SeqDuplicate(exs, rng)
+	mutation := (&SeqMutator{EnabledOps: []string{"duplicate"}}).Mutate(exs, rng, 1)
+	result := mutation.Exchanges
+	if mutation.Status != MutationSkipped {
+		t.Fatal("inapplicable operator was not skipped", mutation)
+	}
 	if len(result) != 0 {
 		t.Fatalf("expected 0 exchanges, got %d", len(result))
 	}
@@ -303,7 +328,11 @@ func TestSeqSwap(t *testing.T) {
 		makeEx("PUT", "/c", ""),
 	}
 	rng := newRNG(42)
-	result := SeqSwap(exs, rng)
+	mutation := (&SeqMutator{EnabledOps: []string{"swap"}}).Mutate(exs, rng, 1)
+	result := mutation.Exchanges
+	if mutation.Status != MutationApplied || len(mutation.Changes) != 1 || len(mutation.Operators) != 1 || mutation.Operators[0] != "seq:swap" {
+		t.Fatal("missing mutation provenance", mutation)
+	}
 	if len(result) != 3 {
 		t.Fatalf("expected 3 exchanges, got %d", len(result))
 	}
@@ -312,7 +341,11 @@ func TestSeqSwap(t *testing.T) {
 func TestSeqSwap_SingleExchange(t *testing.T) {
 	exs := []model.Exchange{makeEx("GET", "/a", "")}
 	rng := newRNG(42)
-	result := SeqSwap(exs, rng)
+	mutation := (&SeqMutator{EnabledOps: []string{"swap"}}).Mutate(exs, rng, 1)
+	result := mutation.Exchanges
+	if mutation.Status != MutationSkipped {
+		t.Fatal("inapplicable operator was not skipped", mutation)
+	}
 	if len(result) != 1 {
 		t.Fatalf("expected 1 exchange, got %d", len(result))
 	}
@@ -320,7 +353,7 @@ func TestSeqSwap_SingleExchange(t *testing.T) {
 
 func TestNewPipeline(t *testing.T) {
 	cfg := DefaultConfig()
-	p := NewPipeline(cfg)
+	p := NewPipeline(cfg, PipelineResources{})
 	if p == nil {
 		t.Fatal("expected non-nil Pipeline")
 	}
@@ -331,7 +364,7 @@ func TestNewPipeline(t *testing.T) {
 
 func TestPipeline_MutateAppliesOperators(t *testing.T) {
 	cfg := DefaultConfig()
-	p := NewPipeline(cfg)
+	p := NewPipeline(cfg, PipelineResources{})
 	body := map[string]interface{}{"key": "value"}
 	for seed := int64(0); seed < 50; seed++ {
 		rng := newRNG(seed)
@@ -343,20 +376,20 @@ func TestPipeline_MutateAppliesOperators(t *testing.T) {
 	}
 }
 
-func TestPipeline_FallbackToPrimitive(t *testing.T) {
-	// With intensity=0, no mutators activate, so primitive fallback
+func TestPipeline_ZeroIntensitySkipsMutation(t *testing.T) {
+	// Zero intensity disables mutation, including the primitive fallback.
 	cfg := DefaultConfig()
-	p := NewPipeline(cfg)
-	ex := makeEx("GET", "/api", "")
+	p := NewPipeline(cfg, PipelineResources{})
+	ex := makeExWithBody("POST", "/api", map[string]any{"key": "value"})
 	rng := newRNG(42)
 	result := p.Mutate(ex, rng, 0.0)
-	if len(result.Operators) == 0 {
-		t.Error("expected primitive fallback operator")
+	if len(result.Operators) != 0 || result.Exchange.Request.BodyB64 != ex.Request.BodyB64 || result.Exchange.Request.Path != ex.Request.Path {
+		t.Error("zero intensity must leave the request unchanged")
 	}
 }
 
 func TestPipeline_SizeLimits(t *testing.T) {
-	cfg := Config{
+	cfg := model.MutationConfig{
 		PathQuery:  true,
 		Headers:    true,
 		JSONBody:   true,
@@ -365,7 +398,7 @@ func TestPipeline_SizeLimits(t *testing.T) {
 		MaxHdrLen:  50,
 		MaxBodyLen: 50,
 	}
-	p := NewPipeline(cfg)
+	p := NewPipeline(cfg, PipelineResources{})
 	bigBody := map[string]interface{}{"key": string(make([]byte, 200))}
 	for seed := int64(0); seed < 20; seed++ {
 		rng := newRNG(seed)
@@ -383,20 +416,20 @@ func TestPipeline_SizeLimits(t *testing.T) {
 }
 
 func TestPipeline_DisabledMutators(t *testing.T) {
-	cfg := Config{
+	cfg := model.MutationConfig{
 		PathQuery: false,
 		Headers:   false,
 		JSONBody:  false,
 		Sequence:  false,
 		Intensity: 0.5,
 	}
-	p := NewPipeline(cfg)
+	p := NewPipeline(cfg, PipelineResources{})
 	rng := newRNG(42)
 	ex := makeEx("GET", "/api", "")
 	result := p.Mutate(ex, rng, 1.0)
-	// Should fallback to primitive
-	if len(result.Operators) == 0 {
-		t.Error("expected primitive fallback")
+	// All categories disabled must leave the exchange alone.
+	if result.Status != MutationSkipped || len(result.Operators) != 0 {
+		t.Error("disabled pipeline unexpectedly mutated")
 	}
 }
 
@@ -453,78 +486,31 @@ func TestCopyExchanges(t *testing.T) {
 	}
 }
 
-func TestEnforceSizeLimits_LongPath(t *testing.T) {
-	cfg := Config{MaxURLLen: 20, MaxHdrLen: 100, MaxBodyLen: 100}
-	p := NewPipeline(cfg)
-	ex := model.Exchange{
-		Request: model.RequestData{
-			Path:    "/a/very/long/path/that/exceeds/the/limit",
-			Headers: map[string][]string{},
-		},
-	}
-	result := p.enforceSizeLimits(ex)
-	if len(result.Request.Path) > 20 {
-		t.Errorf("path length = %d, should be <= 20", len(result.Request.Path))
-	}
-}
-
-func TestEnforceSizeLimits_LongQuery(t *testing.T) {
-	cfg := Config{MaxURLLen: 30, MaxHdrLen: 100, MaxBodyLen: 100}
-	p := NewPipeline(cfg)
-	ex := model.Exchange{
-		Request: model.RequestData{
-			Path:    "/api",
-			Query:   "a=very_long_query_string_that_exceeds",
-			Headers: map[string][]string{},
-		},
-	}
-	result := p.enforceSizeLimits(ex)
-	combined := result.Request.Path
-	if result.Request.Query != "" {
-		combined += "?" + result.Request.Query
-	}
-	if len(combined) > 30+1 {
-		// +1 for the "?" separator
-		t.Errorf("combined length %d > 31", len(combined))
-	}
-}
-
-func TestEnforceSizeLimits_LongHeader(t *testing.T) {
-	cfg := Config{MaxURLLen: 100, MaxHdrLen: 10, MaxBodyLen: 100}
-	p := NewPipeline(cfg)
-	ex := model.Exchange{
-		Request: model.RequestData{
-			Path:    "/api",
-			Headers: map[string][]string{"X-Long": {"abcdefghijklmnop"}},
-		},
-	}
-	result := p.enforceSizeLimits(ex)
-	if len(result.Request.Headers["X-Long"][0]) > 10 {
-		t.Errorf("header value length = %d, should be <= 10", len(result.Request.Headers["X-Long"][0]))
-	}
-}
-
-func TestEnforceSizeLimits_LongBody(t *testing.T) {
-	cfg := Config{MaxURLLen: 100, MaxHdrLen: 100, MaxBodyLen: 10}
-	p := NewPipeline(cfg)
-	bigData := make([]byte, 100)
-	for i := range bigData {
-		bigData[i] = 'A'
-	}
-	ex := model.Exchange{
-		Request: model.RequestData{
-			Path:    "/api",
-			Headers: map[string][]string{},
-			BodyB64: base64.StdEncoding.EncodeToString(bigData),
-		},
-	}
-	result := p.enforceSizeLimits(ex)
-	decoded, _ := base64.StdEncoding.DecodeString(result.Request.BodyB64)
-	if len(decoded) > 10 {
-		t.Errorf("body length = %d, should be <= 10", len(decoded))
-	}
-	if !result.Request.BodyTruncated {
-		t.Error("expected BodyTruncated=true")
+// Rejected candidates preserve exact seed bytes instead of silently truncating them.
+func TestPipelineRejectsOversizedInputIntact(t *testing.T) {
+	for _, field := range []string{"path", "query", "header", "body"} {
+		t.Run(field, func(t *testing.T) {
+			cfg := model.MutationConfig{Headers: true, Header: []string{"add"}, MaxURLLen: 20, MaxHdrLen: 100, MaxBodyLen: 10}
+			ex := model.Exchange{Request: model.RequestData{Method: "POST", Path: "/api", Headers: map[string][]string{}}}
+			switch field {
+			case "path":
+				ex.Request.Path = "/a/very/long/path/that/exceeds/the/limit"
+			case "query":
+				ex.Request.Query = "a=very_long_query_string_that_exceeds"
+			case "header":
+				ex.Request.Headers["X-Long"] = []string{strings.Repeat("x", 101)}
+			case "body":
+				ex.Request.BodyB64 = base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 11)))
+			}
+			original := cloneExchange(ex)
+			result := NewPipeline(cfg, PipelineResources{}).Mutate(ex, newRNG(42), 1)
+			if result.Status == MutationApplied || len(result.Operators) != 0 || len(result.Changes) != 0 {
+				t.Fatal("an oversized candidate was accepted")
+			}
+			if !reflect.DeepEqual(ex, original) || !reflect.DeepEqual(result.Exchange, original) {
+				t.Fatal("budget rejection rewrote the input")
+			}
+		})
 	}
 }
 
@@ -580,7 +566,7 @@ func isFuzzString(s string) bool {
 }
 
 func TestParamMutator_QueryParams(t *testing.T) {
-	m := &ParamMutator{}
+	m := &ParamMutator{EnabledOps: []string{"string_mutation"}}
 	for seed := int64(0); seed < 50; seed++ {
 		rng := newRNG(seed)
 		ex := makeEx("GET", "/api/search", "user=alice&role=admin")
@@ -608,7 +594,7 @@ func TestParamMutator_QueryParams(t *testing.T) {
 }
 
 func TestParamMutator_FormBody(t *testing.T) {
-	m := &ParamMutator{}
+	m := &ParamMutator{EnabledOps: []string{"string_mutation"}}
 	for seed := int64(0); seed < 50; seed++ {
 		rng := newRNG(seed)
 		ex := makeExWithFormBody("POST", "/login", "", "username=admin&password=secret")
@@ -639,7 +625,7 @@ func TestParamMutator_FormBody(t *testing.T) {
 }
 
 func TestParamMutator_NoParams(t *testing.T) {
-	m := &ParamMutator{}
+	m := &ParamMutator{EnabledOps: []string{"add"}}
 	rng := newRNG(42)
 	ex := model.Exchange{
 		Request: model.RequestData{
@@ -649,15 +635,15 @@ func TestParamMutator_NoParams(t *testing.T) {
 		},
 	}
 	result := m.Mutate(ex, rng, 1.0)
-	if result.Operators[0] != "param:string_mutation" {
+	if len(result.Operators) != 1 || result.Operators[0] != "param:add" {
 		t.Errorf("expected param:string_mutation, got %v", result.Operators)
 	}
-	// Fallback should add a "fuzz" query param
+	// The explicit add operator creates a parameter.
 	params, _ := url.ParseQuery(result.Exchange.Request.Query)
 	if len(params) == 0 {
 		t.Error("expected at least one query param after fallback")
 	}
-	fuzzVal := params.Get("fuzz")
+	fuzzVal := params.Get("ffz")
 	if !isFuzzString(fuzzVal) {
 		t.Errorf("fallback param value %q is not a fuzz string", fuzzVal)
 	}
@@ -704,12 +690,12 @@ func TestParamMutator_AllSeeds(t *testing.T) {
 }
 
 func TestPipeline_ParamsMutator(t *testing.T) {
-	cfg := Config{
+	cfg := model.MutationConfig{
 		Params:    true,
 		Intensity: 1.0,
 		MaxURLLen: 8192,
 	}
-	p := NewPipeline(cfg)
+	p := NewPipeline(cfg, PipelineResources{})
 	paramHit := false
 	for seed := int64(0); seed < 100; seed++ {
 		rng := newRNG(seed)
@@ -765,19 +751,19 @@ func TestFuzzStrings_Shared(t *testing.T) {
 
 // --- Operator filter tests ---
 
-func TestFilterOperators_Empty(t *testing.T) {
-	result := filterOperators(nil, allURIOps)
+func TestSelectedOperators_Empty(t *testing.T) {
+	result := selectedOperators("uri", nil, operatorFeatures{})
 	if len(result) != len(allURIOps) {
 		t.Fatalf("expected %d ops for nil enabled, got %d", len(allURIOps), len(result))
 	}
-	result = filterOperators([]string{}, allURIOps)
+	result = selectedOperators("uri", []string{}, operatorFeatures{})
 	if len(result) != len(allURIOps) {
 		t.Fatalf("expected %d ops for empty enabled, got %d", len(allURIOps), len(result))
 	}
 }
 
-func TestFilterOperators_Subset(t *testing.T) {
-	result := filterOperators([]string{"path_segment", "query_param"}, allURIOps)
+func TestSelectedOperators_Subset(t *testing.T) {
+	result := selectedOperators("uri", []string{"path_segment", "query_param"}, operatorFeatures{})
 	if len(result) != 2 {
 		t.Fatalf("expected 2 ops, got %d", len(result))
 	}
@@ -786,29 +772,29 @@ func TestFilterOperators_Subset(t *testing.T) {
 	}
 }
 
-func TestFilterOperators_All(t *testing.T) {
-	result := filterOperators(allURIOps, allURIOps)
+func TestSelectedOperators_All(t *testing.T) {
+	result := selectedOperators("uri", allURIOps, operatorFeatures{})
 	if len(result) != len(allURIOps) {
 		t.Fatalf("expected %d ops, got %d", len(allURIOps), len(result))
 	}
 }
 
-func TestFilterOperators_UnknownFallsBack(t *testing.T) {
-	result := filterOperators([]string{"nonexistent"}, allURIOps)
-	if len(result) != len(allURIOps) {
-		t.Fatalf("expected fallback to all ops for unknown, got %d", len(result))
+func TestSelectedOperators_UnknownIsPreserved(t *testing.T) {
+	result := selectedOperators("uri", []string{"nonexistent"}, operatorFeatures{})
+	if len(result) != 1 || result[0] != "nonexistent" {
+		t.Fatal("unknown operator must remain visible for validation")
 	}
 }
 
-func TestFilterOperators_AllPrimitiveOps(t *testing.T) {
-	result := filterOperators(nil, allPrimitiveOps)
+func TestSelectedOperators_AllPrimitiveOps(t *testing.T) {
+	result := selectedOperators("primitive", nil, operatorFeatures{})
 	if len(result) != 6 {
 		t.Fatalf("expected 6 primitive ops, got %d", len(result))
 	}
 }
 
-func TestFilterOperators_AllSeqOps(t *testing.T) {
-	result := filterOperators(nil, AllSeqOps)
+func TestSelectedOperators_AllSeqOps(t *testing.T) {
+	result := selectedOperators("seq", nil, operatorFeatures{})
 	if len(result) != 4 {
 		t.Fatalf("expected 4 seq ops, got %d", len(result))
 	}
@@ -896,16 +882,16 @@ func TestSeqMutator_OperatorFilter(t *testing.T) {
 }
 
 func TestPipeline_OperatorFiltering(t *testing.T) {
-	cfg := Config{
-		PathQuery:      true,
-		JSONBody:       true,
-		Intensity:      1.0,
-		MaxURLLen:      8192,
-		MaxBodyLen:     1 << 20,
-		URIEnabledOps:  []string{"path_segment"},
-		JSONEnabledOps: []string{"string_mutation"},
+	cfg := model.MutationConfig{
+		PathQuery:  true,
+		JSONBody:   true,
+		Intensity:  1.0,
+		MaxURLLen:  8192,
+		MaxBodyLen: 1 << 20,
+		URI:        []string{"path_segment"},
+		JSON:       []string{"string_mutation"},
 	}
-	p := NewPipeline(cfg)
+	p := NewPipeline(cfg, PipelineResources{})
 	body := map[string]interface{}{"key": "value"}
 	for seed := int64(0); seed < 50; seed++ {
 		rng := newRNG(seed)
@@ -924,7 +910,7 @@ func TestPipeline_OperatorFiltering(t *testing.T) {
 
 func TestPipeline_BackwardCompatibleNoOperatorConfig(t *testing.T) {
 	// No operator lists = all operators enabled (backward compatible)
-	cfg := Config{
+	cfg := model.MutationConfig{
 		PathQuery:  true,
 		Headers:    true,
 		JSONBody:   true,
@@ -933,7 +919,7 @@ func TestPipeline_BackwardCompatibleNoOperatorConfig(t *testing.T) {
 		MaxHdrLen:  8192,
 		MaxBodyLen: 1 << 20,
 	}
-	p := NewPipeline(cfg)
+	p := NewPipeline(cfg, PipelineResources{})
 	body := map[string]interface{}{"key": "value"}
 	foundURI := false
 	foundHeader := false

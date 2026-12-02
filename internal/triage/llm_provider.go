@@ -1,5 +1,3 @@
-// Package triage provides finding analysis, confirmation, minimization,
-// severity scoring, and LLM-assisted triage.
 package triage
 
 import (
@@ -36,8 +34,9 @@ type LLMAnalysisRequest struct {
 	MutationPayload  string
 	BaselineStatus   int
 	AnomalousStatus  int
-	ResponseSnippet  string             // truncated response body (~2000 chars)
-	PreviousAnalysis *model.LLMAnalysis // non-nil when re-analyzing a previously analyzed finding
+	ResponseSnippet  string                 // fixed literal diagnostic markers in prepared requests
+	PreviousAnalysis *model.LLMAnalysis     // legacy input; evidence preparation leaves it nil
+	Evidence         *model.FindingEvidence `json:"evidence,omitempty"`
 }
 
 // LLMDescriptionRequest carries the data needed to generate a finding description.

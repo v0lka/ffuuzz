@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,8 +24,9 @@ import (
 )
 
 type mockCampaignStore struct {
+	runs             sync.Map
 	updateStatusFn   func(ctx context.Context, id string, oldStatus, newStatus model.CampaignStatus) (bool, error)
-	incrementStatsFn func(ctx context.Context, id string, testsDelta, findingsDelta int) error
+	incrementTestsFn func(ctx context.Context, id string, testsDelta int) error
 	listFn           func(ctx context.Context, statusFilter string, limit, offset int) ([]model.Campaign, error)
 }
 
@@ -33,9 +36,9 @@ func (m *mockCampaignStore) UpdateStatus(ctx context.Context, id string, oldStat
 	}
 	return true, nil
 }
-func (m *mockCampaignStore) IncrementStats(ctx context.Context, id string, testsDelta, findingsDelta int) error {
-	if m.incrementStatsFn != nil {
-		return m.incrementStatsFn(ctx, id, testsDelta, findingsDelta)
+func (m *mockCampaignStore) IncrementTests(ctx context.Context, id string, testsDelta int) error {
+	if m.incrementTestsFn != nil {
+		return m.incrementTestsFn(ctx, id, testsDelta)
 	}
 	return nil
 }
@@ -81,7 +84,8 @@ func (m *mockFindingStore) SetReproduceStatus(ctx context.Context, id, status st
 }
 
 type mockArtifactStore struct {
-	createFn func(ctx context.Context, a model.Artifact) error
+	publicationFn func(context.Context, model.Artifact) error
+	createFn      func(ctx context.Context, a model.Artifact) error
 }
 
 func (m *mockArtifactStore) Create(ctx context.Context, a model.Artifact) error {
@@ -131,7 +135,7 @@ func TestIsRunning_NotRunning(t *testing.T) {
 func TestIsRunning_Running(t *testing.T) {
 	e := NewEngine(&mockCampaignStore{}, &mockFindingStore{}, &mockArtifactStore{}, nil, "", zerolog.Nop())
 	e.mu.Lock()
-	e.running["camp-1"] = func() {}
+	e.running["camp-1"] = &campaignRuntime{cancel: func(error) {}}
 	e.mu.Unlock()
 
 	if !e.IsRunning("camp-1") {
@@ -158,10 +162,10 @@ func TestStopCampaign_Running(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	e.mu.Lock()
-	e.running["camp-1"] = func() {
+	e.running["camp-1"] = &campaignRuntime{cancel: func(error) {
 		cancelled = true
 		cancel()
-	}
+	}}
 	e.mu.Unlock()
 
 	err := e.StopCampaign(context.Background(), "camp-1")
@@ -187,7 +191,7 @@ func TestStopCampaign_UpdateStatusError(t *testing.T) {
 	e := NewEngine(cs, &mockFindingStore{}, &mockArtifactStore{}, nil, "", zerolog.Nop())
 
 	e.mu.Lock()
-	e.running["camp-1"] = func() {}
+	e.running["camp-1"] = &campaignRuntime{cancel: func(error) {}}
 	e.mu.Unlock()
 
 	err := e.StopCampaign(context.Background(), "camp-1")
@@ -213,7 +217,7 @@ func TestStopCampaign_FromStarting(t *testing.T) {
 	e := NewEngine(cs, &mockFindingStore{}, &mockArtifactStore{}, nil, "", zerolog.Nop())
 
 	e.mu.Lock()
-	e.running["camp-1"] = func() {}
+	e.running["camp-1"] = &campaignRuntime{cancel: func(error) {}}
 	e.mu.Unlock()
 
 	err := e.StopCampaign(context.Background(), "camp-1")
@@ -275,11 +279,13 @@ func TestStopAll(t *testing.T) {
 	e := NewEngine(cs, &mockFindingStore{}, &mockArtifactStore{}, nil, "", zerolog.Nop())
 
 	e.mu.Lock()
-	e.running["c1"] = func() { cancelledIDs["c1"] = true }
-	e.running["c2"] = func() { cancelledIDs["c2"] = true }
+	e.running["c1"] = &campaignRuntime{cancel: func(error) { cancelledIDs["c1"] = true }}
+	e.running["c2"] = &campaignRuntime{cancel: func(error) { cancelledIDs["c2"] = true }}
 	e.mu.Unlock()
 
-	e.StopAll(context.Background())
+	if err := e.StopAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 
 	if !cancelledIDs["c1"] {
 		t.Error("expected c1 to be cancelled")
@@ -301,6 +307,9 @@ func TestFailCampaign(t *testing.T) {
 		},
 	}
 	e := NewEngine(cs, &mockFindingStore{}, &mockArtifactStore{}, nil, "", zerolog.Nop())
+	e.mu.Lock()
+	e.running["camp-1"] = &campaignRuntime{cancel: func(error) {}}
+	e.mu.Unlock()
 	e.failCampaign(context.Background(), "camp-1", model.CampaignStarting, context.DeadlineExceeded)
 
 	if !updateCalled {
@@ -331,7 +340,10 @@ func TestRecoverStuckCampaigns(t *testing.T) {
 	}
 
 	e := NewEngine(cs, &mockFindingStore{}, &mockArtifactStore{}, nil, "", zerolog.Nop())
-	e.RecoverStuckCampaigns(context.Background())
+	summary, err := e.RecoverStuckCampaigns(context.Background())
+	if err != nil || summary.Recovered != 3 {
+		t.Fatalf("recovery: %+v, %v", summary, err)
+	}
 
 	if listCalls != 3 {
 		t.Errorf("expected 3 List calls, got %d", listCalls)
@@ -354,8 +366,9 @@ func TestRecoverStuckCampaigns_ListError(t *testing.T) {
 	}
 
 	e := NewEngine(cs, &mockFindingStore{}, &mockArtifactStore{}, nil, "", zerolog.Nop())
-	// Should not panic
-	e.RecoverStuckCampaigns(context.Background())
+	if _, err := e.RecoverStuckCampaigns(context.Background()); err == nil {
+		t.Fatal("list failure did not block recovery")
+	}
 }
 
 func TestRecoverStuckCampaigns_UpdateError(t *testing.T) {
@@ -369,8 +382,9 @@ func TestRecoverStuckCampaigns_UpdateError(t *testing.T) {
 	}
 
 	e := NewEngine(cs, &mockFindingStore{}, &mockArtifactStore{}, nil, "", zerolog.Nop())
-	// Should not panic even when UpdateStatus fails
-	e.RecoverStuckCampaigns(context.Background())
+	if _, err := e.RecoverStuckCampaigns(context.Background()); err == nil {
+		t.Fatal("transition failure did not block recovery")
+	}
 }
 
 func TestStartCampaign_UpdateStatusFails(t *testing.T) {
@@ -380,9 +394,9 @@ func TestStartCampaign_UpdateStatusFails(t *testing.T) {
 		},
 	}
 	e := NewEngine(cs, &mockFindingStore{}, &mockArtifactStore{}, nil, "", zerolog.Nop())
-	campaign := &model.Campaign{ID: "c1", Status: model.CampaignCreated}
+	campaign := &model.Campaign{ID: "c1", Status: model.CampaignCreated, RecordingIDs: []string{"seed"}}
 	err := e.StartCampaign(context.Background(), campaign)
-	if err == nil {
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Error("expected error when UpdateStatus fails")
 	}
 }
@@ -394,7 +408,7 @@ func TestStartCampaign_NotExpectedState(t *testing.T) {
 		},
 	}
 	e := NewEngine(cs, &mockFindingStore{}, &mockArtifactStore{}, nil, "", zerolog.Nop())
-	campaign := &model.Campaign{ID: "c1", Status: model.CampaignCreated}
+	campaign := &model.Campaign{ID: "c1", Status: model.CampaignCreated, RecordingIDs: []string{"seed"}}
 	err := e.StartCampaign(context.Background(), campaign)
 	if err == nil {
 		t.Error("expected error when campaign not in expected state")
@@ -686,11 +700,11 @@ func TestNewWorker(t *testing.T) {
 	if w.id != 1 {
 		t.Errorf("worker id = %d, want 1", w.id)
 	}
-	if w.campaignID != "camp-1" {
-		t.Errorf("campaignID = %q, want camp-1", w.campaignID)
+	if w.accounting.campaignID != "camp-1" {
+		t.Errorf("campaignID = %q, want camp-1", w.accounting.campaignID)
 	}
-	if w.baseURL != "http://localhost:8080" {
-		t.Errorf("baseURL = %q", w.baseURL)
+	if w.observer.baseURL != "http://localhost:8080" {
+		t.Errorf("baseURL = %q", w.observer.baseURL)
 	}
 }
 
@@ -740,24 +754,24 @@ func TestWorkerRun_ProcessesTask(t *testing.T) {
 
 	testsProcessed := 0
 	cs := &mockCampaignStore{
-		incrementStatsFn: func(ctx context.Context, id string, testsDelta, findingsDelta int) error {
+		incrementTestsFn: func(ctx context.Context, id string, testsDelta int) error {
 			testsProcessed += testsDelta
 			return nil
 		},
 	}
 
 	w := NewWorker(WorkerConfig{
-		CampaignID: "camp-1",
-		BaseURL:    backend.URL,
-		Pipeline:   mutate.NewPipeline(mutate.Config{}),
-		Detector:   anomaly.NewMultiDetector(model.AnomalyConfig{}, zerolog.Nop()),
-		Triager:    triage.NewTriager(),
-		Replayer:   replayer.New(nil, zerolog.Nop()),
-		Findings:   &mockFindingStore{},
-		Artifacts:  &mockArtifactStore{},
-		Campaigns:  cs,
-		Baselines:  make(map[string]*anomaly.BaselineEntry),
-		Logger:     zerolog.Nop(),
+		CampaignID:       "camp-1",
+		BaseURL:          backend.URL,
+		Pipeline:         mutate.NewPipeline(model.MutationConfig{}, mutate.PipelineResources{}),
+		Detector:         anomaly.NewMultiDetector(model.AnomalyConfig{}, zerolog.Nop()),
+		Triager:          triage.NewTriager(),
+		Replayer:         replayer.New(nil, zerolog.Nop()),
+		Findings:         &mockFindingStore{},
+		Artifacts:        &mockArtifactStore{},
+		Campaigns:        cs,
+		RecordedStatuses: make(map[string]int),
+		Logger:           zerolog.Nop(),
 	})
 
 	taskCh := make(chan SeedTask, 1)
@@ -800,7 +814,9 @@ func TestWorkerWriteArtifact(t *testing.T) {
 		Endpoint: "/test",
 	}
 
-	w.writeArtifact(context.Background(), "finding-1", session, hit, 42, []string{"op1"})
+	if err := w.evidenceForTest().writeArtifact(context.Background(), "finding-1", session, hit, 42, []string{"op1"}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Verify artifact file was created
 	artifactPath := filepath.Join(dir, "camp-1", "finding-1.json")
@@ -839,8 +855,9 @@ func TestWorkerWriteArtifact_BadDir(t *testing.T) {
 	hit := anomaly.AnomalyHit{Type: model.FindingTimeout}
 	session := model.RecordingSession{ID: "s1"}
 
-	// Should not panic
-	w.writeArtifact(context.Background(), "f1", session, hit, 0, nil)
+	if err := w.evidenceForTest().writeArtifact(context.Background(), "f1", session, hit, 0, nil); err == nil {
+		t.Fatal("unwritable artifact destination reported success")
+	}
 }
 
 func TestWorkerWriteArtifact_ArtifactStoreError(t *testing.T) {
@@ -860,8 +877,9 @@ func TestWorkerWriteArtifact_ArtifactStoreError(t *testing.T) {
 	hit := anomaly.AnomalyHit{Type: model.FindingTimeout}
 	session := model.RecordingSession{ID: "s1"}
 
-	// Should not panic even when artifact store fails
-	w.writeArtifact(context.Background(), "f1", session, hit, 0, nil)
+	if err := w.evidenceForTest().writeArtifact(context.Background(), "f1", session, hit, 0, nil); err == nil {
+		t.Fatal("artifact receipt failure reported success")
+	}
 }
 
 func TestWorkerHandleHit_Dedup(t *testing.T) {
@@ -886,7 +904,11 @@ func TestWorkerHandleHit_Dedup(t *testing.T) {
 	}
 	session := model.RecordingSession{ID: "s1"}
 
-	w.handleHit(context.Background(), hit, session, nil, "", 0, nil)
+	if err := w.processorForTest().handleHit(context.Background(), hit, session, nil, "", 0, nil); err != nil {
+
+		t.Fatal(err)
+
+	}
 }
 
 func TestWorkerHandleHit_ExistsBySignatureError(t *testing.T) {
@@ -910,8 +932,10 @@ func TestWorkerHandleHit_ExistsBySignatureError(t *testing.T) {
 		Exchange: model.Exchange{Request: model.RequestData{BodyB64: ""}},
 	}
 
-	// Should not panic, should return early
-	w.handleHit(context.Background(), hit, model.RecordingSession{}, nil, "", 0, nil)
+	// Dedup lookup failures must reach the caller.
+	if err := w.processorForTest().handleHit(context.Background(), hit, model.RecordingSession{}, nil, "", 0, nil); err == nil {
+		t.Fatal("dedup read failure was hidden")
+	}
 }
 
 func TestWorkerHandleHit_CreateError(t *testing.T) {
@@ -935,8 +959,10 @@ func TestWorkerHandleHit_CreateError(t *testing.T) {
 		Exchange: model.Exchange{Request: model.RequestData{BodyB64: ""}},
 	}
 
-	// Should not panic, should return after create error
-	w.handleHit(context.Background(), hit, model.RecordingSession{}, nil, "", 0, nil)
+	// Insert failures must reach the caller.
+	if err := w.processorForTest().handleHit(context.Background(), hit, model.RecordingSession{}, nil, "", 0, nil); err == nil {
+		t.Fatal("insert failure was hidden")
+	}
 }
 
 func TestWorkerHandleHit_NewFinding(t *testing.T) {
@@ -973,7 +999,11 @@ func TestWorkerHandleHit_NewFinding(t *testing.T) {
 	}
 	session := model.RecordingSession{ID: "s1"}
 
-	w.handleHit(context.Background(), hit, session, nil, "", 0, nil)
+	if err := w.processorForTest().handleHit(context.Background(), hit, session, nil, "", 0, nil); err != nil {
+
+		t.Fatal(err)
+
+	}
 
 	if !findingCreated {
 		t.Error("expected finding to be created")
@@ -997,19 +1027,19 @@ func TestWorkerHandleHit_WithConfirmation(t *testing.T) {
 	}
 
 	w := NewWorker(WorkerConfig{
-		CampaignID:  "camp-1",
-		BaseURL:     backend.URL,
-		ArtifactDir: t.TempDir(),
-		Findings:    fs,
-		Artifacts:   &mockArtifactStore{},
-		Campaigns:   &mockCampaignStore{},
-		Triager:     triage.NewTriager(),
-		Replayer:    replayer.New(nil, zerolog.Nop()),
-		Detector:    anomaly.NewMultiDetector(model.AnomalyConfig{Detect5xx: true}, zerolog.Nop()),
-		AnomalyCfg:  model.AnomalyConfig{Detect5xx: true},
-		TriageCfg:   model.TriageConfig{ConfirmRuns: 2},
-		Baselines:   make(map[string]*anomaly.BaselineEntry),
-		Logger:      zerolog.Nop(),
+		CampaignID:       "camp-1",
+		BaseURL:          backend.URL,
+		ArtifactDir:      t.TempDir(),
+		Findings:         fs,
+		Artifacts:        &mockArtifactStore{},
+		Campaigns:        &mockCampaignStore{},
+		Triager:          triage.NewTriager(),
+		Replayer:         replayer.New(nil, zerolog.Nop()),
+		Detector:         anomaly.NewMultiDetector(model.AnomalyConfig{Detect5xx: true}, zerolog.Nop()),
+		AnomalyCfg:       model.AnomalyConfig{Detect5xx: true},
+		TriageCfg:        model.TriageConfig{ConfirmRuns: 2},
+		RecordedStatuses: make(map[string]int),
+		Logger:           zerolog.Nop(),
 	})
 
 	hit := anomaly.AnomalyHit{
@@ -1025,7 +1055,11 @@ func TestWorkerHandleHit_WithConfirmation(t *testing.T) {
 		},
 	}
 
-	w.handleHit(context.Background(), hit, session, nil, "", 42, nil)
+	if err := w.processorForTest().handleHit(context.Background(), hit, session, nil, "", 42, nil); err != nil {
+
+		t.Fatal(err)
+
+	}
 
 	if !confirmed {
 		t.Log("confirmation may not have succeeded (depends on replay)")
@@ -1039,19 +1073,19 @@ func TestWorkerHandleHit_WithMinimization(t *testing.T) {
 	defer backend.Close()
 
 	w := NewWorker(WorkerConfig{
-		CampaignID:  "camp-1",
-		BaseURL:     backend.URL,
-		ArtifactDir: t.TempDir(),
-		Findings:    &mockFindingStore{},
-		Artifacts:   &mockArtifactStore{},
-		Campaigns:   &mockCampaignStore{},
-		Triager:     triage.NewTriager(),
-		Replayer:    replayer.New(nil, zerolog.Nop()),
-		Detector:    anomaly.NewMultiDetector(model.AnomalyConfig{Detect5xx: true}, zerolog.Nop()),
-		AnomalyCfg:  model.AnomalyConfig{Detect5xx: true},
-		TriageCfg:   model.TriageConfig{ConfirmRuns: 1, EnableMinimization: true},
-		Baselines:   make(map[string]*anomaly.BaselineEntry),
-		Logger:      zerolog.Nop(),
+		CampaignID:       "camp-1",
+		BaseURL:          backend.URL,
+		ArtifactDir:      t.TempDir(),
+		Findings:         &mockFindingStore{},
+		Artifacts:        &mockArtifactStore{},
+		Campaigns:        &mockCampaignStore{},
+		Triager:          triage.NewTriager(),
+		Replayer:         replayer.New(nil, zerolog.Nop()),
+		Detector:         anomaly.NewMultiDetector(model.AnomalyConfig{Detect5xx: true}, zerolog.Nop()),
+		AnomalyCfg:       model.AnomalyConfig{Detect5xx: true},
+		TriageCfg:        model.TriageConfig{ConfirmRuns: 1, EnableMinimization: true},
+		RecordedStatuses: make(map[string]int),
+		Logger:           zerolog.Nop(),
 	})
 
 	hit := anomaly.AnomalyHit{
@@ -1069,25 +1103,27 @@ func TestWorkerHandleHit_WithMinimization(t *testing.T) {
 	}
 
 	// Should not panic - exercises the minimization code path
-	w.handleHit(context.Background(), hit, session, nil, "", 42, nil)
+	if err := w.processorForTest().handleHit(context.Background(), hit, session, nil, "", 42, nil); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestWorkerHandleHit_ConfirmationError(t *testing.T) {
 	// Test the path where confirmation returns an error
 	w := NewWorker(WorkerConfig{
-		CampaignID:  "camp-1",
-		BaseURL:     "http://127.0.0.1:1", // will fail connection
-		ArtifactDir: t.TempDir(),
-		Findings:    &mockFindingStore{},
-		Artifacts:   &mockArtifactStore{},
-		Campaigns:   &mockCampaignStore{},
-		Triager:     triage.NewTriager(),
-		Replayer:    replayer.New(nil, zerolog.Nop()),
-		Detector:    anomaly.NewMultiDetector(model.AnomalyConfig{Detect5xx: true}, zerolog.Nop()),
-		AnomalyCfg:  model.AnomalyConfig{Detect5xx: true},
-		TriageCfg:   model.TriageConfig{ConfirmRuns: 2},
-		Baselines:   make(map[string]*anomaly.BaselineEntry),
-		Logger:      zerolog.Nop(),
+		CampaignID:       "camp-1",
+		BaseURL:          "http://127.0.0.1:1", // will fail connection
+		ArtifactDir:      t.TempDir(),
+		Findings:         &mockFindingStore{},
+		Artifacts:        &mockArtifactStore{},
+		Campaigns:        &mockCampaignStore{},
+		Triager:          triage.NewTriager(),
+		Replayer:         replayer.New(nil, zerolog.Nop()),
+		Detector:         anomaly.NewMultiDetector(model.AnomalyConfig{Detect5xx: true}, zerolog.Nop()),
+		AnomalyCfg:       model.AnomalyConfig{Detect5xx: true},
+		TriageCfg:        model.TriageConfig{ConfirmRuns: 2},
+		RecordedStatuses: make(map[string]int),
+		Logger:           zerolog.Nop(),
 	})
 
 	hit := anomaly.AnomalyHit{
@@ -1102,7 +1138,9 @@ func TestWorkerHandleHit_ConfirmationError(t *testing.T) {
 	}
 
 	// Should not panic even when confirmation fails
-	w.handleHit(context.Background(), hit, session, nil, "", 0, nil)
+	if err := w.processorForTest().handleHit(context.Background(), hit, session, nil, "", 0, nil); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestWorkerHandleHit_UpdateStatusError(t *testing.T) {
@@ -1118,19 +1156,19 @@ func TestWorkerHandleHit_UpdateStatusError(t *testing.T) {
 	}
 
 	w := NewWorker(WorkerConfig{
-		CampaignID:  "camp-1",
-		BaseURL:     backend.URL,
-		ArtifactDir: t.TempDir(),
-		Findings:    fs,
-		Artifacts:   &mockArtifactStore{},
-		Campaigns:   &mockCampaignStore{},
-		Triager:     triage.NewTriager(),
-		Replayer:    replayer.New(nil, zerolog.Nop()),
-		Detector:    anomaly.NewMultiDetector(model.AnomalyConfig{Detect5xx: true}, zerolog.Nop()),
-		AnomalyCfg:  model.AnomalyConfig{Detect5xx: true},
-		TriageCfg:   model.TriageConfig{ConfirmRuns: 1},
-		Baselines:   make(map[string]*anomaly.BaselineEntry),
-		Logger:      zerolog.Nop(),
+		CampaignID:       "camp-1",
+		BaseURL:          backend.URL,
+		ArtifactDir:      t.TempDir(),
+		Findings:         fs,
+		Artifacts:        &mockArtifactStore{},
+		Campaigns:        &mockCampaignStore{},
+		Triager:          triage.NewTriager(),
+		Replayer:         replayer.New(nil, zerolog.Nop()),
+		Detector:         anomaly.NewMultiDetector(model.AnomalyConfig{Detect5xx: true}, zerolog.Nop()),
+		AnomalyCfg:       model.AnomalyConfig{Detect5xx: true},
+		TriageCfg:        model.TriageConfig{ConfirmRuns: 1},
+		RecordedStatuses: make(map[string]int),
+		Logger:           zerolog.Nop(),
 	})
 
 	hit := anomaly.AnomalyHit{
@@ -1145,7 +1183,9 @@ func TestWorkerHandleHit_UpdateStatusError(t *testing.T) {
 	}
 
 	// Should not panic even when update status fails
-	w.handleHit(context.Background(), hit, session, nil, "", 0, nil)
+	if err := w.processorForTest().handleHit(context.Background(), hit, session, nil, "", 0, nil); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestWorkerProcessTask_BasicMutation(t *testing.T) {
@@ -1156,24 +1196,24 @@ func TestWorkerProcessTask_BasicMutation(t *testing.T) {
 
 	testsDone := 0
 	cs := &mockCampaignStore{
-		incrementStatsFn: func(ctx context.Context, id string, testsDelta, findingsDelta int) error {
+		incrementTestsFn: func(ctx context.Context, id string, testsDelta int) error {
 			testsDone += testsDelta
 			return nil
 		},
 	}
 
 	w := NewWorker(WorkerConfig{
-		CampaignID: "camp-1",
-		BaseURL:    backend.URL,
-		Pipeline:   mutate.NewPipeline(mutate.Config{}),
-		Detector:   anomaly.NewMultiDetector(model.AnomalyConfig{}, zerolog.Nop()),
-		Triager:    triage.NewTriager(),
-		Replayer:   replayer.New(nil, zerolog.Nop()),
-		Findings:   &mockFindingStore{},
-		Artifacts:  &mockArtifactStore{},
-		Campaigns:  cs,
-		Baselines:  make(map[string]*anomaly.BaselineEntry),
-		Logger:     zerolog.Nop(),
+		CampaignID:       "camp-1",
+		BaseURL:          backend.URL,
+		Pipeline:         mutate.NewPipeline(model.MutationConfig{}, mutate.PipelineResources{}),
+		Detector:         anomaly.NewMultiDetector(model.AnomalyConfig{}, zerolog.Nop()),
+		Triager:          triage.NewTriager(),
+		Replayer:         replayer.New(nil, zerolog.Nop()),
+		Findings:         &mockFindingStore{},
+		Artifacts:        &mockArtifactStore{},
+		Campaigns:        cs,
+		RecordedStatuses: make(map[string]int),
+		Logger:           zerolog.Nop(),
 	})
 
 	task := SeedTask{
@@ -1195,25 +1235,25 @@ func TestWorkerProcessTask_BasicMutation(t *testing.T) {
 
 func TestWorkerProcessTask_WithSeqMutator(t *testing.T) {
 	cs := &mockCampaignStore{}
-	pipeline := mutate.NewPipeline(mutate.Config{})
+	pipeline := mutate.NewPipeline(model.MutationConfig{}, mutate.PipelineResources{})
 	seqMutator := &mutate.SeqMutator{}
 	detector := anomaly.NewMultiDetector(model.AnomalyConfig{}, zerolog.Nop())
 	rep := replayer.New(nil, zerolog.Nop())
 	triager := triage.NewTriager()
 
 	w := NewWorker(WorkerConfig{
-		CampaignID: "camp-1",
-		BaseURL:    "http://127.0.0.1:1",
-		Pipeline:   pipeline,
-		SeqMutator: seqMutator,
-		Detector:   detector,
-		Triager:    triager,
-		Replayer:   rep,
-		Findings:   &mockFindingStore{},
-		Artifacts:  &mockArtifactStore{},
-		Campaigns:  cs,
-		Baselines:  make(map[string]*anomaly.BaselineEntry),
-		Logger:     zerolog.Nop(),
+		CampaignID:       "camp-1",
+		BaseURL:          "http://127.0.0.1:1",
+		Pipeline:         pipeline,
+		SeqMutator:       seqMutator,
+		Detector:         detector,
+		Triager:          triager,
+		Replayer:         rep,
+		Findings:         &mockFindingStore{},
+		Artifacts:        &mockArtifactStore{},
+		Campaigns:        cs,
+		RecordedStatuses: make(map[string]int),
+		Logger:           zerolog.Nop(),
 	})
 
 	task := SeedTask{
@@ -1328,3 +1368,85 @@ func TestBuildResponseData_LargeBody(t *testing.T) {
 		t.Errorf("decoded body length = %d, want %d", len(decoded), 64*1024)
 	}
 }
+
+// A concurrent state change is a recovery failure, not a recovered campaign.
+func TestRecoveryRejectsLostTransition(t *testing.T) {
+	cs := &mockCampaignStore{
+		listFn: func(context.Context, string, int, int) ([]model.Campaign, error) {
+			return []model.Campaign{{ID: "c1"}}, nil
+		},
+		updateStatusFn: func(context.Context, string, model.CampaignStatus, model.CampaignStatus) (bool, error) {
+			return false, nil
+		},
+	}
+	e := NewEngine(cs, &mockFindingStore{}, &mockArtifactStore{}, nil, "", zerolog.Nop())
+	summary, err := e.RecoverStuckCampaigns(context.Background())
+	if err == nil || summary.Recovered != 0 {
+		t.Fatalf("false recovery: %+v %v", summary, err)
+	}
+}
+
+// Recovering a full page removes it from the filter; the next page starts at zero.
+func TestRecoveryVisitsAllPagesAndHonorsCancellation(t *testing.T) {
+	remaining := 205
+	cs := &mockCampaignStore{
+		listFn: func(ctx context.Context, status string, limit, offset int) ([]model.Campaign, error) {
+			if offset != 0 {
+				t.Fatal("recovery skipped changed rows")
+			}
+			if status != string(model.CampaignStarting) {
+				return nil, nil
+			}
+			n := min(limit, remaining)
+			rows := make([]model.Campaign, n)
+			for i := range rows {
+				rows[i].ID = fmt.Sprint(remaining - i)
+			}
+			return rows, nil
+		},
+		updateStatusFn: func(context.Context, string, model.CampaignStatus, model.CampaignStatus) (bool, error) {
+			remaining--
+			return true, nil
+		},
+	}
+	e := NewEngine(cs, &mockFindingStore{}, &mockArtifactStore{}, nil, "", zerolog.Nop())
+	summary, err := e.RecoverStuckCampaigns(context.Background())
+	if err != nil || summary.Recovered != 205 || remaining != 0 {
+		t.Fatalf("incomplete recovery: %+v %v", summary, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err = e.RecoverStuckCampaigns(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+// Test stores implement the same required receipt contracts as production stores.
+func (m *mockFindingStore) CreateWithArtifact(ctx context.Context, f model.Finding, a model.Artifact) error {
+	return m.Create(ctx, f)
+}
+func (m *mockArtifactStore) SetPublication(ctx context.Context, a model.Artifact) error {
+	if m.publicationFn != nil {
+		return m.publicationFn(ctx, a)
+	}
+	if a.State == "READY" {
+		return m.Create(ctx, a)
+	}
+	return nil
+}
+
+func (m *mockFindingStore) ClaimReproduction(ctx context.Context) (*model.ReproductionAttempt, error) {
+	id, runs, found, err := m.ClaimNextReproduceJob(ctx)
+	if err != nil || !found {
+		return nil, err
+	}
+	return &model.ReproductionAttempt{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", FindingID: id, Runs: runs, Status: model.ReproduceRunning}, nil
+}
+func (m *mockFindingStore) CompleteReproduction(ctx context.Context, a model.ReproductionAttempt) error {
+	return m.SetReproduceStatus(ctx, a.FindingID, string(a.Status))
+}
+
+func (*mockFindingStore) ListUngroupedConfirmed(context.Context, string, int) ([]model.Finding, error) {
+	return nil, nil
+}
+func (*mockFindingStore) UpdateFindingGroups(context.Context, map[string]string) error { return nil }

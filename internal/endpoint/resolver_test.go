@@ -2,8 +2,10 @@ package endpoint
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 )
@@ -49,18 +51,25 @@ func (m *mockMerger) MergeRecordings(_ context.Context, origin Origin, sourcePre
 	return len(sourcePrefixes), nil
 }
 
-func (m *mockMerger) ListDistinctPaths(_ context.Context, origin Origin) ([]string, error) {
+func (m *mockMerger) ReadCataloguePage(_ context.Context, after *CataloguePath, limit int) (CataloguePage, error) {
 	if m.listPathsErr != nil {
-		return nil, m.listPathsErr
+		return CataloguePage{}, m.listPathsErr
 	}
-	return m.paths[origin], nil
-}
-
-func (m *mockMerger) ListOrigins(_ context.Context) ([]Origin, error) {
 	if m.listOriginsErr != nil {
-		return nil, m.listOriginsErr
+		return CataloguePage{}, m.listOriginsErr
 	}
-	return m.origins, nil
+	var paths []CataloguePath
+	for _, origin := range m.origins {
+		for _, path := range m.paths[origin] {
+			entry := CataloguePath{Origin: origin, Path: path}
+			if after == nil || compareCatalogue(entry, *after) > 0 {
+				paths = append(paths, entry)
+			}
+		}
+	}
+	slices.SortFunc(paths, compareCatalogue)
+	more := len(paths) > limit
+	return CataloguePage{Paths: paths[:min(len(paths), limit)], More: more}, nil
 }
 
 func (m *mockMerger) getMergeCalls() []mergeCall {
@@ -79,6 +88,7 @@ func TestResolver_ObservePath_NoCollapse(t *testing.T) {
 	t.Parallel()
 	mm := newMockMerger()
 	r := NewResolver(mm, testLogger())
+	t.Cleanup(func() { _ = r.Close(context.Background()) })
 
 	origin := Origin{Scheme: "https", Host: "api.example.com", Port: 443}
 
@@ -103,6 +113,7 @@ func TestResolver_ObservePath_TriggersCollapse(t *testing.T) {
 	t.Parallel()
 	mm := newMockMerger()
 	r := NewResolver(mm, testLogger())
+	t.Cleanup(func() { _ = r.Close(context.Background()) })
 
 	origin := Origin{Scheme: "https", Host: "api.example.com", Port: 443}
 
@@ -122,6 +133,7 @@ func TestResolver_ObservePath_HeuristicAssistedCollapse(t *testing.T) {
 	t.Parallel()
 	mm := newMockMerger()
 	r := NewResolver(mm, testLogger())
+	t.Cleanup(func() { _ = r.Close(context.Background()) })
 
 	origin := Origin{Scheme: "https", Host: "api.example.com", Port: 443}
 
@@ -140,6 +152,7 @@ func TestResolver_ObservePath_EmptyPath(t *testing.T) {
 	t.Parallel()
 	mm := newMockMerger()
 	r := NewResolver(mm, testLogger())
+	t.Cleanup(func() { _ = r.Close(context.Background()) })
 
 	origin := Origin{Scheme: "http", Host: "localhost", Port: 80}
 
@@ -167,6 +180,7 @@ func TestResolver_RebuildFromDB(t *testing.T) {
 	}
 
 	r := NewResolver(mm, testLogger())
+	t.Cleanup(func() { _ = r.Close(context.Background()) })
 	err := r.RebuildFromDB(context.Background())
 	if err != nil {
 		t.Fatalf("RebuildFromDB failed: %v", err)
@@ -189,6 +203,7 @@ func TestResolver_RebuildFromDB_NoOrigins(t *testing.T) {
 	mm.origins = nil
 
 	r := NewResolver(mm, testLogger())
+	t.Cleanup(func() { _ = r.Close(context.Background()) })
 	err := r.RebuildFromDB(context.Background())
 	if err != nil {
 		t.Fatalf("RebuildFromDB failed: %v", err)
@@ -204,6 +219,7 @@ func TestResolver_MultipleOrigins(t *testing.T) {
 	t.Parallel()
 	mm := newMockMerger()
 	r := NewResolver(mm, testLogger())
+	t.Cleanup(func() { _ = r.Close(context.Background()) })
 
 	origin1 := Origin{Scheme: "https", Host: "api.example.com", Port: 443}
 	origin2 := Origin{Scheme: "https", Host: "other.example.com", Port: 443}
@@ -216,17 +232,6 @@ func TestResolver_MultipleOrigins(t *testing.T) {
 	r.ObservePath(origin2, "/v1/alpha")
 	r.ObservePath(origin2, "/v1/beta")
 
-	// Give async merge a moment to fire.
-	// Use getMergeCalls which is synchronised.
-	calls := mm.getMergeCalls()
-
-	// origin1 should have a merge call; origin2 should not.
-	var origin1Merges int
-	for _, c := range calls {
-		if c.Origin == origin1 {
-			origin1Merges++
-		}
-	}
 	// After the first collapse, a single new literal alongside {_} does not
 	// meet collapseMinWithPlaceholder (needs 2), so it stays literal.
 	got := r.ObservePath(origin1, "/v1/delta")
@@ -241,46 +246,19 @@ func TestResolver_MultipleOrigins(t *testing.T) {
 		t.Errorf("expected /v1/{_} after heuristic-assisted collapse, got %s", got2)
 	}
 
-	_ = origin1Merges // just checking no panic
-}
-
-func TestRewritePath(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		segments []string
-		position int
-		original string
-		want     string
-	}{
-		{[]string{"api", "users", "123"}, 2, "/api/users/123", "/api/users/{_}"},
-		{[]string{"api", "users"}, 1, "/api/users", "/api/{_}"},
-		{[]string{"api"}, 0, "/api", "/{_}"},
-		{[]string{"a", "b", "c"}, 5, "/a/b/c", "/a/b/c"}, // position out of range
+	// Wait for completed calls before checking origin isolation and merge count.
+	deadline := time.Now().Add(3 * time.Second)
+	calls := mm.getMergeCalls()
+	for len(calls) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+		calls = mm.getMergeCalls()
 	}
-
-	for _, tt := range tests {
-		got := rewritePath(tt.segments, tt.position, tt.original)
-		if got != tt.want {
-			t.Errorf("rewritePath(%v, %d, %q) = %q, want %q",
-				tt.segments, tt.position, tt.original, got, tt.want)
-		}
+	if len(calls) != 2 {
+		t.Fatalf("expected two merges, got %+v", calls)
 	}
-}
-
-func TestJoinSegments(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		in   []string
-		want string
-	}{
-		{nil, ""},
-		{[]string{"a"}, "a"},
-		{[]string{"a", "b", "c"}, "a/b/c"},
-	}
-	for _, tt := range tests {
-		got := joinSegments(tt.in)
-		if got != tt.want {
-			t.Errorf("joinSegments(%v) = %q, want %q", tt.in, got, tt.want)
+	for _, c := range calls {
+		if c.Origin != origin1 || c.TargetPrefix != "/v1/{_}" {
+			t.Fatalf("merge crossed origins or changed its target: %+v", c)
 		}
 	}
 }

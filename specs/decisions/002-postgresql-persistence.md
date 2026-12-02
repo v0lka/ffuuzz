@@ -20,7 +20,7 @@ Use PostgreSQL 16 as the sole persistence layer. Access PostgreSQL through `jmoi
 - `sqlx.StructScan` reduces boilerplate while keeping SQL explicit and reviewable
 - Embedded migrations (`//go:embed migrations/*.sql`) ensure the binary is self-contained
 - `FOR UPDATE SKIP LOCKED` enables safe concurrent reproduce job consumption
-- Optimistic locking prevents campaign status race conditions without row-level locks
+- Conditional status updates reject stale campaign transitions; PostgreSQL still locks updated rows, and other lifecycle/quota paths use explicit row locks
 
 ### Negative
 - PostgreSQL is a hard runtime dependency — `docker-compose.yml` provides one, but the tool won't start without it
@@ -35,3 +35,20 @@ Use PostgreSQL 16 as the sole persistence layer. Access PostgreSQL through `jmoi
 - **GORM or other ORM**: Would reduce boilerplate but obscure query behavior. Rejected in favor of explicit SQL for security tooling where data integrity is critical.
 - **MongoDB**: Native JSON storage would simplify the JSONB pattern. Rejected to keep operational dependencies minimal (PostgreSQL is already required).
 - **File-based storage (BoltDB, Badger)**: No external process dependency. Rejected because the web dashboard requires query flexibility (filtering, sorting, aggregation).
+
+
+## Data-preserving recording upgrades
+
+Migration 003 preserves legacy session identities and references when adding
+`target_path`. Legacy sessions did not necessarily represent one endpoint, so
+their path remains empty rather than being inferred from one exchange. The
+endpoint unique index covers nonempty paths; unknown-path sessions can coexist.
+Migration 025 applies this same policy to existing databases. Both changes run
+inside explicit SQL transactions. Reverting 025 fails transactionally if unknown
+paths would violate the old index, without deleting or merging sessions.
+
+This intentionally corrects an unapplied historical migration as well as adding
+a new one: a later migration alone cannot prevent data deletion during upgrades
+from versions 1 or 2. Data already removed by the old migration requires an
+external backup. Fresh, legacy-version-2 and version-24 upgrades are checked
+against isolated PostgreSQL schemas, including repeat startup.

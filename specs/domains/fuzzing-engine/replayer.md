@@ -2,128 +2,76 @@
 
 ## Responsibility
 
-Sends HTTP exchanges to the target server and collects responses. Supports stateful replay via `WorkerContext`, which manages per-worker state: cookie jars, variable extraction from responses, and variable substitution into subsequent requests using `{{var}}` placeholders.
+Sends HTTP exchanges to the selected target and collects bounded responses. `WorkerContext` owns cookies, manually extracted variables and stateful bindings. The engine and triage use `ReplayIsolatedSession`, which creates fresh state for each observation; steps within that observation share it.
 
 ## Key Types
 
-```go
-type Replayer struct {
-    client  *http.Client
-    logger  zerolog.Logger
-}
-
-type ExchangeResult struct {
-    Exchange   model.Exchange
-    StatusCode int
-    RespHeaders map[string][]string
-    RespBody    []byte
-    DurationMs int64
-    Err         error
-}
-
-type WorkerContext struct {
-    CookieJar  *cookiejar.Jar
-    Variables  map[string]string
-    Client     *http.Client
-    Logger     zerolog.Logger
-}
-
-type ExtractionRule struct {
-    Name   string  // variable name for {{var}} substitution
-    Source string  // "body" or "header"
-    Header string  // header name (if Source == "header")
-    Regex  string  // regex with a capture group
-}
-```
+- `Replayer` is the HTTP adapter. It retains the configured client/transport, traffic policy, request limits and shared `ResponseBudget`.
+- `model.ExchangeResult` contains the original exchange, `RequestBeforeReplay`, status, headers, body, `BodyTruncated`, request provenance and any exchange error. `Release()` ends its retained-response lease; copied results share an idempotent release.
+- `WorkerContext` contains a private cookie jar, HTTP client, `map[string]string` variables and session-scoped stateful bindings. It is not goroutine-safe.
+- `model.ResponseExtractionRule` identifies a variable name, body/header source, optional header name and regex with a capture group. The original serialized shape is retained for saved baseline compatibility.
 
 ## Public API
 
-### `New(client *http.Client, logger zerolog.Logger) *Replayer`
-Creates a replayer. If `client` is nil, creates a default HTTP client with configurable timeout.
-
-### `ReplayExchange(ctx context.Context, ex model.Exchange, baseURL string, wctx *WorkerContext) (ExchangeResult, error)`
-Sends a single exchange to the target. Applies variable substitutions from `wctx.Variables` to the request. Extracts variables from the response according to `wctx` extraction rules. Updates `wctx.CookieJar` from `Set-Cookie` headers.
-
-### `ReplaySession(ctx context.Context, session model.RecordingSession, baseURL string, wctx *WorkerContext, logger zerolog.Logger) ([]ExchangeResult, error)`
-Replays all exchanges in a session sequentially. Each exchange sees the state accumulated from previous exchanges (cookies, variables). Used by triage for confirmation and minimization.
-
-## Variable Substitution
-
-The replayer supports `{{var}}` placeholders in request paths, query strings, headers, and bodies:
-
-```
-Request: POST /api/orders/{{order_id}}/items
-Variables: {"order_id": "12345"}
-Replayed: POST /api/orders/12345/items
-```
-
-### Extraction
-
-Variables are extracted from responses using regex capture groups defined in `ExtractionRule`:
-
 ```go
-type ExtractionRule struct {
-    Name   string  // "order_id"
-    Source string  // "body"
-    Regex  string  // `"orderId":\s*"(\d+)"`
-}
+New(client *http.Client, logger zerolog.Logger) *Replayer
+ReplayExchange(ctx context.Context, ex model.Exchange, baseURL string,
+    wctx *WorkerContext) ExchangeResult
+ReplaySession(ctx context.Context, session model.RecordingSession, baseURL string,
+    wctx *WorkerContext, rules []ExtractionRule) ([]ExchangeResult, error)
+ReplayIsolatedSession(ctx context.Context, session model.RecordingSession,
+    baseURL string, budget time.Duration,
+    rules []model.ResponseExtractionRule) ([]model.ExchangeResult, error)
 ```
 
-When the response body matches the regex, the capture group value is stored in `wctx.Variables["order_id"]` for use in subsequent requests.
+`New(nil, ...)` selects the default client. `ReplayExchange` applies substitutions and stateful bindings, sends one exchange, and records transport/body failures in its result. `ReplaySession` prepares extraction rules before any traffic and replays steps sequentially. Invalid rules, session cancellation and extraction-memory exhaustion are session errors; a failed exchange remains available in the result list. Callers release returned results after detection, confirmation or publication.
 
-### Per-Worker State
+`ReplayIsolatedSession` copies the configured client policy, gives it a fresh cookie jar and the requested timeout, then calls `ReplaySession`. Direct `ReplaySession` callers own their context lifetime and may deliberately preserve values between calls.
 
-- **CookieJar**: Standard `net/http/cookiejar`. Persists cookies across exchanges within a session. Each worker has its own jar.
-- **Variables**: `map[string]string`. Extracted from responses and substituted into subsequent requests.
-- **Client**: `*http.Client`. The HTTP client used for replay. Shared across exchanges but per-worker (each worker gets its own client).
+## Variables and extraction
 
-## Internal Flow
+Templates use `{{name}}` in paths, query strings, headers and decoded bodies. Values are inserted once; placeholders inside a value are not recursively expanded. Expansion is subject to the resolved request limits. Unknown literal placeholders retain the existing behavior of remaining unchanged.
 
-```
-ReplayRequest(exchange):
-    │
-    ├── Build URL: baseURL + exchange.Request.Path [+ "?" + Query]
-    │
-    ├── Apply variable substitutions:
-    │   └── Replace {{var}} with wctx.Variables[var] in path, query, headers, body
-    │
-    ├── Create http.Request with method, headers, body
-    │
-    ├── Apply timeout context (from Config.ReqTimeoutMs)
-    │
-    ├── client.Do(req) → response
-    │
-    ├── Read response body (full, no truncation in replay)
-    │
-    ├── Extract variables from response:
-    │   └── For each ExtractionRule: match regex → store in wctx.Variables
-    │
-    ├── Update cookies:
-    │   └── wctx.CookieJar.SetCookies(response cookies)
-    │
-    └── Return ExchangeResult{Exchange, StatusCode, Headers, Body, DurationMs, Err}
-```
+At most 64 configured extraction rules are compiled once per replay. A rule's first capture becomes its value. No match preserves the previous value; an unmatched optional capture stores an explicit empty string, matching Go regexp semantics. Standalone `ExtractVariables` skips invalid rules and returns resource errors.
+
+Body matching searches the byte buffer directly. Only the selected capture is copied into its owned string; header captures are cloned as well. A short value cannot retain the entire response. Total variable-value lengths in a context are limited to the existing `MaxSessionResponseMemory` (32 MiB). Replacement subtracts the old value's length. Exhaustion returns `ErrResponseMemory` before another value is stored and stops the session before another request. This value limit is separate from the shared raw-response buffer budget.
+
+### Incomplete responses
+
+Body rules never extract from a truncated body. Header rules may still use received headers. Previously valid values survive an incomplete or unrelated response. If a missing body variable became unavailable because of an incomplete response, a later request depending on it fails before transmission. Independent steps may proceed; a later complete capture makes that variable available again. Ordinary unknown literal placeholders are unaffected.
+
+A transport/body error ends the session's exchange loop. Stateful producer capture also rejects incomplete responses. A known exploration prefix additionally checks its expected produced values before continuing.
+
+## Memory and timing
+
+- A response body is captured up to 8 MiB. An oversized successful response has `BodyTruncated=true`; truncation alone is not a transport error.
+- One session retains at most 32 MiB of response body capacity plus owned header strings and conservative map/value-container charges. Header storage is reserved before copying; refusal returns `ErrResponseMemory` with no partial header map.
+- Campaigns and reproduction share a runtime-owned `ResponseBudget`, 256 MiB by default. A single result lease covers headers and body; buffer growth additionally accounts for temporarily overlapping allocations. `Release()` clears both fields without mutating maps shared by result copies. These are retained-storage charges, not an exact process heap/RSS limit.
+- The standard replay transport explicitly retains Go's 10 MiB response-header parsing ceiling. Go's HTTP/2 conversion adds 320 bytes to a positive HTTP/1 setting; this does not reject previously accepted responses. Injected transport limits remain unchanged. Framing probes retain their separate 64 KiB cumulative header ceiling.
+- Recognized local header/trailer parsing limits carry `model.ErrResponseHeadersTooLarge` while preserving the original transport error. Controlled comparisons treat capture exhaustion in any preparation or target response as `comparison_limit`, never a negative target observation. Formal comparisons also bound retained headers and body capacity together to 32 MiB.
+- HTTP/2's encoded-header and HPACK string guards can erase size-limit detail into connection `PROTOCOL_ERROR`/`COMPRESSION_ERROR`. Such indistinguishable parsing failures carry `model.ErrResponseCaptureIncomplete` and remain `incomplete`/inconclusive rather than being labelled a proven header limit or a negative criterion observation.
+- Variable strings own their captures and have the separate 32 MiB per-context value limit described above.
+- Queue waits for traffic admission/pacing are excluded from the active HTTP timeout and reported target latency. Caller deadlines continue to run.
+- The network slot remains held through response-body processing. Redirects and retries consume their own jointly admitted pacing permits.
+
+## Target Scope
+
+The base URL is parsed independently from recording data. After substitution, the request must retain its scheme, hostname, effective port and configured userinfo. A path such as `@other-host/path` cannot change the selected origin: replay returns `ErrTargetScope`, `PhaseBeforeRequest` and `RequestSent=false` without contacting either server.
+
+Wire paths, percent escapes, repeated slashes, queries and base path prefixes are preserved. Redirects remain within the selected HTTP(S) origin; stricter configured redirect callbacks cannot be widened.
 
 ## Invariants
 
-- Each worker has its own `WorkerContext`. Variables and cookies are never shared between workers.
-- Variable substitution applies to path, query string, headers, and body. If `{{var}}` is not in `Variables`, the placeholder is left unchanged.
-- Extraction is opt-in: it runs only when `ExtractionRules` is non-nil.
-- Cookie state is maintained per-worker per-session. When replaying a session with `ReplaySession`, cookies from exchange N are available to exchange N+1.
-- Replay request timeout is separate from the MITM proxy timeout. It is configured per campaign via `CampaignLimits.ReqTimeoutMs`.
-- The replayer does not truncate response bodies. Unlike the MITM proxy (which truncates at `MaxBodyBytes`), replay captures the full body for anomaly detection.
+- Isolated observations do not share cookies or variables. Steps within a session share their context.
+- `model.CloneExchange` owns mutable request/response fields, including optional scalar schema bounds; the pre-substitution request snapshot uses that same clone.
+- Malformed extraction rules fail before target traffic.
+- Truncated bodies cannot generate fresh manual variables or complete stateful producer evidence.
+- A missing variable attributed to an incomplete body prevents dependent traffic without blocking independent steps.
+- Missing captures do not clear unrelated or previously valid values.
+- Extracted values and raw response buffers each have explicit bounds and different lifetimes.
+- Consumers release response leases only after finishing with the returned bytes.
 
-## Dependencies
+## Related
 
-| Package | Used for |
-|---------|----------|
-| `internal/model` | `Exchange`, `ExtractionRule` |
-
-## Edge Cases
-
-- **Target unreachable**: `ExchangeResult.Err` is set to the connection error. Workers handle this.
-- **Variable not found**: `{{missing}}` remains as literal text in the request.
-- **Regex doesn't match**: Variable is not stored. No error. Subsequent requests using `{{var}}` won't have the value substituted.
-- **Concurrent replay**: Each `ReplayExchange` call is independent. `WorkerContext` is not goroutine-safe — each worker must have its own context.
-- **Nil ExtractionRules**: Extraction is skipped. No variables are created.
-- **Empty cookie jar**: First request has no cookies. Cookies accumulate from `Set-Cookie` headers in responses.
+- [`engine-replayer.md`](../../contracts/engine-replayer.md) — engine and triage replay port.
+- [`security-model.md`](../../architecture/security-model.md) — scope, request expansion and private evidence.

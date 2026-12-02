@@ -13,10 +13,17 @@ import (
 // Dictionary holds fuzzing dictionary entries with global and per-endpoint values.
 // It is safe for concurrent use from multiple worker goroutines.
 type Dictionary struct {
-	mu     sync.RWMutex
-	global map[string][]string            // header name → values
-	perEP  map[string]map[string][]string // endpoint pattern → header name → values
+	mu              sync.RWMutex
+	global          map[string][]string            // header name → values
+	perEP           map[string]map[string][]string // endpoint pattern → header name → values
+	extractedValues int
+	extractedBytes  int
 }
+
+// Automatic sampling is bounded independently of explicit user dictionaries.
+const maxExtractedPerHeader = 64
+const maxExtractedValues = 8192
+const maxExtractedBytes = 4 << 20
 
 // dictFileFormat is the on-disk format for a dictionary JSON file.
 type dictFileFormat struct {
@@ -102,11 +109,7 @@ func (d *Dictionary) AllHeaders(endpoint string) []string {
 			seen[h] = true
 		}
 	}
-	headers := make([]string, 0, len(seen))
-	for h := range seen {
-		headers = append(headers, h)
-	}
-	return headers
+	return mapKeys(seen)
 }
 
 // LoadFromFile reads a JSON dictionary file and merges it into the dictionary.
@@ -119,22 +122,30 @@ func (d *Dictionary) LoadFromFile(path string) error {
 	if err := json.Unmarshal(data, &f); err != nil {
 		return err
 	}
+	d.Merge(f.Global, f.Endpoints)
+	return nil
+}
+
+// Merge uses the same stable ordering for file and inline campaign dictionaries.
+func (d *Dictionary) Merge(global map[string][]string, endpoints map[string]map[string][]string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for h, vals := range f.Global {
+	// Merge case variants in lexical order, preserving each value list's order.
+	for _, h := range mapKeys(global) {
+		vals := global[h]
 		hl := strings.ToLower(h)
 		d.global[hl] = append(d.global[hl], vals...)
 	}
-	for ep, headers := range f.Endpoints {
+	for ep, headers := range endpoints {
 		if d.perEP[ep] == nil {
 			d.perEP[ep] = make(map[string][]string)
 		}
-		for h, vals := range headers {
+		for _, h := range mapKeys(headers) {
+			vals := headers[h]
 			hl := strings.ToLower(h)
 			d.perEP[ep][hl] = append(d.perEP[ep][hl], vals...)
 		}
 	}
-	return nil
 }
 
 // commonCTypes is a set of Content-Type values too common to be useful as dictionary entries.
@@ -191,13 +202,19 @@ func (d *Dictionary) ExtractFromTraffic(sessions []model.RecordingSession) {
 	for _, sess := range sessions {
 		for _, ex := range sess.Entries {
 			epp := endpoint.NormalizePath(ex.Request.Path)
-			for h, vals := range ex.Request.Headers {
+			// A fixed corpus and seed must not inherit Go map iteration order.
+			for _, h := range mapKeys(ex.Request.Headers) {
+				vals := ex.Request.Headers[h]
 				hl := strings.ToLower(h)
 				if skipHeaders[hl] {
 					continue
 				}
 				for _, v := range vals {
-					if v == "" || isCommonValue(hl, v) {
+					cost := len(epp) + len(hl) + len(v)
+					if v == "" || isCommonValue(hl, v) || len(v) > 8192 || len(d.perEP[epp][hl]) >= maxExtractedPerHeader {
+						continue
+					}
+					if d.extractedValues >= maxExtractedValues || cost > maxExtractedBytes-d.extractedBytes {
 						continue
 					}
 					if d.perEP[epp] == nil {
@@ -213,6 +230,8 @@ func (d *Dictionary) ExtractFromTraffic(sessions []model.RecordingSession) {
 					}
 					if !found {
 						d.perEP[epp][hl] = append(d.perEP[epp][hl], v)
+						d.extractedValues++
+						d.extractedBytes += cost
 					}
 				}
 			}

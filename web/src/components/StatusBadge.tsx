@@ -1,20 +1,5 @@
 import type { CampaignStatus, FindingType, FindingStatus } from "@/types/api";
 
-/**
- * Renders an endpoint string with CSS text-overflow: ellipsis when it doesn't fit.
- * The full value is available in the title tooltip on hover.
- */
-export function TruncatedEndpoint({ value }: { value: string }) {
-    return (
-        <span
-            className="font-mono text-xs block overflow-hidden whitespace-nowrap text-ellipsis"
-            title={value}
-        >
-            {value}
-        </span>
-    );
-}
-
 const campaignStatusColors: Record<CampaignStatus, string> = {
     CREATED: "badge-neutral",
     STARTING: "badge-info",
@@ -30,6 +15,15 @@ export const findingTypeColors: Record<FindingType, string> = {
     SERVER_ERROR: "badge-error",
     LATENCY_REGRESSION: "badge-info",
     REGEX_MATCH: "badge-secondary",
+    STATUS_CODE_CHANGE: "badge-warning",
+    RESPONSE_SIZE_CHANGE: "badge-info",
+    HEADER_CHANGE: "badge-info",
+    RESPONSE_DIFF: "badge-secondary",
+    CONNECTION_ERROR: "badge-warning",
+    OPEN_REDIRECT: "badge-error",
+    REFLECTION: "badge-warning",
+    ISOLATION_FOREST_ANOMALY: "badge-info",
+    EMBEDDING_ANOMALY: "badge-info",
 };
 
 const findingStatusColors: Record<FindingStatus, string> = {
@@ -38,28 +32,24 @@ const findingStatusColors: Record<FindingStatus, string> = {
 };
 
 export function CampaignStatusBadge({ status }: { status: CampaignStatus }) {
-    return (
-        <span className={`badge badge-sm ${campaignStatusColors[status]}`}>
-            {status}
-        </span>
-    );
+    return <span className={`badge badge-sm ${campaignStatusColors[status]}`}>{status}</span>;
 }
 
 export function FindingTypeBadge({ type, httpStatus }: { type: FindingType; httpStatus?: number }) {
-    const label =
-        type === "SERVER_ERROR" && httpStatus != null
-            ? String(httpStatus)
-            : type.replace(/_/g, " ");
-    return (
-        <span className={`badge badge-sm ${findingTypeColors[type]}`}>
-            {label}
-        </span>
-    );
+    const label = type === "SERVER_ERROR" && httpStatus != null ? String(httpStatus) : type.replace(/_/g, " ");
+    return <span className={`badge badge-sm ${findingTypeColors[type]}`}>{label}</span>;
 }
 
 export function FindingStatusBadge({ status }: { status: FindingStatus }) {
     return (
-        <span className={`badge badge-sm ${findingStatusColors[status]}`}>
+        <span
+            title={
+                status === "CONFIRMED"
+                    ? "Detector observation reproduced; separate from a human vulnerability assessment"
+                    : "Detector observation not confirmed"
+            }
+            className={`badge badge-sm ${findingStatusColors[status]}`}
+        >
             {status}
         </span>
     );
@@ -74,9 +64,5 @@ const methodColors: Record<string, string> = {
 };
 
 export function MethodBadge({ method }: { method: string }) {
-    return (
-        <span className={`badge badge-sm ${methodColors[method] ?? "badge-ghost"}`}>
-            {method}
-        </span>
-    );
+    return <span className={`badge badge-sm ${methodColors[method] ?? "badge-ghost"}`}>{method}</span>;
 }

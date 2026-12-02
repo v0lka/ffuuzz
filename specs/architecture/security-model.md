@@ -1,114 +1,46 @@
 # Security Model
 
-## Overview
+## TLS interception
 
-FFUUZZ operates as a local security testing tool that intercepts HTTPS traffic through MITM techniques. It generates its own root CA certificate, dynamically creates per-hostname leaf certificates, and uses them to decrypt TLS connections for analysis. The security model prioritises isolation: certificates are local-scope only, TLS verification against upstream servers can be relaxed for testing, and variable extraction from responses carries defined safety boundaries.
-
-## Diagram
-
-```
-                        TLS INTERCEPTION FLOW
-   ┌──────────┐                              ┌──────────┐
-   │  Client  │── CONNECT target.com:443 ──► │  Proxy   │
-   │(browser) │                              │  (:8080) │
-   └──────────┘                              └────┬─────┘
-                                                  │
-                   ┌──────────────────────────────┤
-                   │                              │
-                   ▼                              ▼
-   ┌──────────────────────────┐    ┌──────────────────────────┐
-   │  CertStore               │    │  TLS to Origin            │
-   │                          │    │                          │
-   │  1. Load/generate root CA│    │  client.DialTLS("tcp",   │
-   │  2. GetCertFor(host)     │    │    "target.com:443",     │
-   │  3. LRU cache lookup     │    │    tls.Config{           │
-   │  4. if miss: sign leaf   │    │      InsecureSkipVerify: │
-   │     cert with root CA    │    │        TLSSkipVerify,    │
-   │  5. persist to disk      │    │      ServerName: host,   │
-   │  6. singleflight dedup   │    │    })                    │
-   └──────────┬───────────────┘    └──────────────────────────┘
-              │
-              ▼
-   ┌──────────────────────────┐
-   │  MITM TLS Handshake      │
-   │                          │
-   │  tls.Config{             │
-   │    Certificates: [leaf], │
-   │    MinVersion: config,   │
-   │    CipherSuites: config, │
-   │    SessionTicketsDisabled│
-   │  }                       │
-   └──────────┬───────────────┘
-              │
-              ▼
-         Client ←TLS→ Proxy ←TLS→ Origin
-         (leaf cert)   (origin cert or skip verify)
-```
-
-## Components
+The MITM proxy terminates the client's TLS connection with a leaf certificate signed by the FFUUZZ CA. It opens a separate TLS connection to the origin. The test client must trust the public CA for interception to work.
 
 ### Root CA and Certificate Generation
 
-The `store.CertStore` (`internal/store/store.go`) manages all TLS certificates:
+[`store.CertStore`](../../internal/store/store.go) manages both the CA and the leaves.
 
-- **Root CA**: Generated on first run and persisted to the `cert_dir` (default: `certs/`). Falls back to loading from disk on subsequent runs. The root CA is a 2048-bit RSA key with a self-signed X.509 certificate valid for 10 years.
-- **Leaf certificates**: Generated on-demand per hostname via `GetCertFor(host)`. Each leaf cert is signed by the root CA, valid for 1 year, with the hostname in the Subject Common Name and DNS SAN.
-- **LRU cache**: In-memory cache of generated certificates (default capacity: 1000). Cache misses trigger `singleflight.Group.Do` to prevent duplicate concurrent certificate generation for the same hostname.
-- **Memory-only mode**: When `-cert-memory-only` is set, certificates are generated in-memory only and never persisted to disk.
-- **Prometheus metrics** track cache hits, misses, and evictions (`CertCacheHits`, `CertCacheMisses`, `CertCacheEvictions`).
+- In disk mode, FFUUZZ creates an RSA-2048 root CA in the private `cert_dir` when both files are absent. It reuses a valid existing pair and refuses to replace an incomplete pair. The public certificate is `ca.pem`.
+- In memory-only mode, each certificate store creates an ephemeral root and keeps its certificates in memory.
+- A leaf is valid for at most one year and within the root's validity interval. Its subject alternative name is a DNS name or IP address according to the target. The LRU reuses current leaves. Concurrent misses for the same normalized host share a generation attempt.
+- Trust the public CA only in the test client that needs interception. Keep the disk CA private key inside its protected certificate directory.
 
 ### TLS Config Hardening
 
-The `config.TLSConfig` struct controls TLS security parameters:
+Client-side interception defaults to TLS 1.2 as its minimum, with a 10-second handshake timeout. The store applies the configured minimum version and optional cipher and session ticket settings. Upstream verification is on by default. A testing environment with an untrusted certificate can use an appropriate trusted CA or an explicit verification override.
 
-```
-MinVersion:        TLS 1.2 or 1.3 (default: no restriction)
-HandshakeTimeout:  10s
-CipherSuites:      configurable list (default: modern suites)
-SessionTickets:    disabled by default (-tls-no-tickets)
-```
+## Variable extraction safety
 
-### Upstream TLS Verification
+Configured rules extract the first regex capture from a response body or header. Replay validates and compiles the rules before sending traffic. Values belong to the private replay context and can be used by later steps in that session. Each isolated observation starts with fresh state. Truncated bodies cannot supply a fresh value, and a later request that depends on a value made unavailable by truncation fails before transmission.
 
-The MITM proxy forwards traffic to the origin server using `http.Transport` with a custom `TLSClientConfig`:
+See the [replay contract](../domains/fuzzing-engine/replayer.md#variables-and-extraction) for limits and incomplete-response behavior.
 
-- `InsecureSkipVerify`: controlled by `TLSSkipVerify` config (default: `true`). When `true`, the proxy does not verify the origin server's TLS certificate. This is typical for testing environments with self-signed certs.
-- `ServerName`: set to the target hostname for SNI.
+## Recorded data sensitivity
 
-### Variable Extraction Safety
+The recorder stores URLs, headers and body prefixes up to `MaxBodyBytes` (64 KiB by default). Base64 encodes body bytes. PostgreSQL recordings and local artifacts can contain credentials needed for replay. Treat these stores as private. Public evidence and report projections apply their own redaction and artifact access rules.
 
-The `replayer.WorkerContext` (`internal/replayer/`) supports extracting variables from HTTP responses using regex capture groups and substituting them into subsequent requests via `{{var}}` placeholders:
+## Control-plane and persistence boundaries
 
-- **Source**: body (regex match on response body) or header (regex match on header value)
-- **Scope**: per-worker — variables persist within a single worker's `WorkerContext` and are not shared across workers
-- **Defined per campaign** via `CampaignConfig.ExtractionRules`
-- **No default extraction rules**: the user must explicitly configure rules. No automatic extraction occurs.
+The HTTP server is wrapped by `controlAccess` in `internal/api/access.go`. Protected routes are `/api`, `/api/*`, `/metrics` and `/healthz`; `/mcp` uses its independent access policy. Authentication and browser access checks are separate mechanisms:
 
-### Recorded Data Sensitivity
+- **Local mode without an API token**: `config.ValidateAPIAccess` allows only a `localhost` or literal loopback listener. Protected requests also require a loopback peer and must pass the Host/Origin checks. An arbitrary DNS name is not accepted as a local listener merely because it resolves to loopback.
+- **API token configured**: protected requests require `Authorization: Bearer <token>`, including on a loopback listener. The configured token contains at least 32 bytes and no whitespace or control characters. Token comparison is constant-time.
+- **Direct network mode**: a non-loopback listener requires an API token, and `config.LoadAPITLS` requires a control-server certificate/key pair before serving. This certificate is separate from the MITM CA. The network listener has no implicit browser origins; permitted origins are configured explicitly.
+- **Host/Origin checks**: these restrict browser access and rebinding/cross-site requests; they do not authenticate a user. REST origin normalization and the configured allowlist do not replace Bearer authentication.
+- **HTTP MCP**: the endpoint requires its own Bearer token of at least 32 bytes and checks any supplied Origin against its exact allowlist. REST credentials do not replace or bypass this boundary. Stdio MCP reserves stdout for the protocol.
 
-FFUUZZ records full HTTP request and response bodies (Base64-encoded), headers, and URLs. These are stored in PostgreSQL and potentially in artifact files on disk. The tool does not implement encryption-at-rest or data scrubbing — it is designed for local development and testing environments.
+Public errors do not expose SQL or internal file paths.
 
-## Invariants
+Artifact reads are confined to the selected directory. Publication is recoverable and stored payloads carry an explicit schema version. Runtime setting metadata masks database credentials and model keys.
 
-- The root CA private key is generated once per installation and never leaves the `cert_dir`. No key material is transmitted over the network.
-- Each hostname gets exactly one leaf certificate (enforced by `singleflight`). Two concurrent requests for the same hostname will produce one certificate, not two.
-- `TLSSkipVerify` defaults to `true`. This is intentional for testing: the proxy must work against targets with self-signed or invalid certificates.
-- Variable extraction is opt-in. Without `CampaignConfig.ExtractionRules`, no variables are extracted or substituted.
-- Extracted variables are scoped to a single worker. Worker A cannot access variables extracted by Worker B.
-- Request and response bodies are truncated at `MaxBodyBytes` (default 64KB) during recording. Bodies larger than this limit are recorded as truncated.
-- The API server exposes no authentication. All endpoints at `:8081` are intended for local access only.
-
-## Anti-patterns
-
-- **DO NOT** expose the proxy or API server to untrusted networks. The tool has no authentication and the proxy decrypts all traffic.
-- **DO NOT** decrease `TLSSkipVerify` to `false` in a setting where upstream certificates are invalid — the proxy will fail to connect.
-- **DO NOT** store the root CA private key outside the `cert_dir`. The key allows impersonation of any hostname.
-- **DO NOT** add automatic variable extraction rules. All extraction must be explicitly configured by the user per campaign.
-- **DO NOT** share `WorkerContext` across workers. Each worker must have its own state (cookies, variables, extraction rules).
-
-## Related
-
-- [`layers.md`](layers.md) — where cert store fits in the layer architecture
-- [`data-flow.md`](data-flow.md) — TLS interception in the proxy flow
-- [`domains/fuzzing-engine/replayer.md`](../domains/fuzzing-engine/replayer.md) — WorkerContext and variable substitution details
-- [`contracts/cli-infrastructure.md`](../contracts/cli-infrastructure.md) — cert store wiring at startup
+Ownership loss closes admission and starts shutdown. The runtime keeps SQL pools
+open through the manual browser capture join and the services' bounded final-write windows.
+See [runtime ownership and shutdown](layers.md#composition-and-lifetime).

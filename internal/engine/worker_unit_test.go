@@ -15,7 +15,7 @@ func TestDeepCopyExchange_NilHeaders(t *testing.T) {
 		Request:  model.RequestData{Method: "GET", Path: "/test"},
 		Response: model.ResponseData{Status: 200},
 	}
-	copied := deepCopyExchange(ex)
+	copied := model.CloneExchange(ex)
 	if copied.Request.Method != "GET" {
 		t.Errorf("Method = %q, want GET", copied.Request.Method)
 	}
@@ -43,7 +43,7 @@ func TestDeepCopyExchange_WithHeaders(t *testing.T) {
 		Response: model.ResponseData{Status: 201, Headers: respHeaders},
 	}
 
-	copied := deepCopyExchange(ex)
+	copied := model.CloneExchange(ex)
 
 	// Verify independence: mutate original, check copy is unaffected
 	reqHeaders["Content-Type"] = []string{"text/plain"}
@@ -65,7 +65,7 @@ func TestDeepCopyExchange_OnlyRequestHeaders(t *testing.T) {
 		Request:  model.RequestData{Headers: map[string][]string{"A": {"1"}}},
 		Response: model.ResponseData{Status: 200},
 	}
-	copied := deepCopyExchange(ex)
+	copied := model.CloneExchange(ex)
 	if copied.Request.Headers == nil {
 		t.Fatal("expected non-nil request headers")
 	}
@@ -79,7 +79,7 @@ func TestDeepCopyExchange_OnlyResponseHeaders(t *testing.T) {
 		Request:  model.RequestData{Method: "GET"},
 		Response: model.ResponseData{Status: 200, Headers: map[string][]string{"B": {"2"}}},
 	}
-	copied := deepCopyExchange(ex)
+	copied := model.CloneExchange(ex)
 	if copied.Request.Headers != nil {
 		t.Error("expected nil request headers")
 	}
@@ -245,10 +245,10 @@ func TestNewWorker_Fields(t *testing.T) {
 	if w.id != 3 {
 		t.Errorf("id = %d, want 3", w.id)
 	}
-	if w.campaignID != "camp-1" {
-		t.Errorf("campaignID = %q", w.campaignID)
+	if w.accounting.campaignID != "camp-1" {
+		t.Errorf("campaignID = %q", w.accounting.campaignID)
 	}
-	if w.baseURL != "http://localhost:8080" {
-		t.Errorf("baseURL = %q", w.baseURL)
+	if w.observer.baseURL != "http://localhost:8080" {
+		t.Errorf("baseURL = %q", w.observer.baseURL)
 	}
 }

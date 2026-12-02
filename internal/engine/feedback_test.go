@@ -21,25 +21,25 @@ func TestSeedInterestTracker_NovelStatusCode(t *testing.T) {
 	tracker := NewSeedInterestTracker()
 
 	// First 200 — novel status code
-	inc := tracker.RecordResponse("seed1", 200, "")
+	inc := tracker.RecordObservation("seed1", "", 200, []byte(""))
 	if inc <= 0 {
 		t.Errorf("first 200 should give increment (novel status code), got %f", inc)
 	}
 
 	// Same 200 again — no novelty
-	inc = tracker.RecordResponse("seed1", 200, "")
+	inc = tracker.RecordObservation("seed1", "", 200, []byte(""))
 	if inc > 0 {
 		t.Errorf("repeat 200 should give no increment, got %f", inc)
 	}
 
 	// Novel 500 with error body — status novelty + error novelty
-	inc = tracker.RecordResponse("seed1", 500, "error")
+	inc = tracker.RecordObservation("seed1", "", 500, []byte("error"))
 	if inc <= 0 {
 		t.Error("novel 500 + error should give positive increment")
 	}
 
 	// Same status, different error — error novelty only
-	inc = tracker.RecordResponse("seed1", 500, "another error")
+	inc = tracker.RecordObservation("seed1", "", 500, []byte("another error"))
 	if inc <= 0 {
 		t.Error("different error should give positive increment")
 	}
@@ -48,19 +48,19 @@ func TestSeedInterestTracker_NovelStatusCode(t *testing.T) {
 func TestSeedInterestTracker_NovelError(t *testing.T) {
 	tracker := NewSeedInterestTracker()
 
-	inc := tracker.RecordResponse("seed1", 500, "unique error body")
+	inc := tracker.RecordObservation("seed1", "", 500, []byte("unique error body"))
 	if inc <= 0 {
 		t.Error("novel error body should give positive increment")
 	}
 
 	// Same error body — no novelty
-	inc = tracker.RecordResponse("seed1", 500, "unique error body")
+	inc = tracker.RecordObservation("seed1", "", 500, []byte("unique error body"))
 	if inc > 0 {
 		t.Errorf("repeat error should give no increment, got %f", inc)
 	}
 
 	// Different error body — novelty
-	inc = tracker.RecordResponse("seed1", 500, "different error")
+	inc = tracker.RecordObservation("seed1", "", 500, []byte("different error"))
 	if inc <= 0 {
 		t.Error("different error body should give positive increment")
 	}
@@ -114,7 +114,7 @@ func TestSeedInterestTracker_Concurrency(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			tracker.RecordResponse("seed1", 200+i%5, "error")
+			tracker.RecordObservation("seed1", "", 200+i%5, []byte("error"))
 		}(i)
 	}
 	for i := 0; i < 10; i++ {

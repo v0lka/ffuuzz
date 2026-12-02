@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -18,14 +20,29 @@ func (s *Server) streamCampaignStats(c *gin.Context) {
 		return
 	}
 
-	// Verify campaign exists.
-	campaign, err := s.campaigns.GetByID(c.Request.Context(), id)
-	if err != nil {
-		s.internalError(c, "GET_FAILED", err)
+	// Bound observers independently of campaign execution and connection lifetime.
+	select {
+	case s.streamSlots <- struct{}{}:
+		defer func() { <-s.streamSlots }()
+	default:
+		errorResponse(c, http.StatusTooManyRequests, "OBSERVER_LIMIT", "too many statistics observers")
 		return
 	}
+
+	// Server shutdown releases this observer without canceling the campaign.
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	stop := context.AfterFunc(s.streamCtx, cancel)
+	defer stop()
+	defer cancel()
+	// Do not leave a stream deadline on a connection reused for another request.
+	defer func() { _ = sseController(c.Writer).SetWriteDeadline(time.Time{}) }()
+	c.Request = c.Request.WithContext(ctx)
+
+	// Bound preflight without limiting the stream lifetime.
+	read, finishRead := context.WithTimeout(ctx, 2*time.Second)
+	campaign := s.requireCampaign(c, read, id, "GET_FAILED")
+	finishRead()
 	if campaign == nil {
-		errorResponse(c, http.StatusNotFound, "NOT_FOUND", "campaign not found")
 		return
 	}
 
@@ -35,12 +52,12 @@ func (s *Server) streamCampaignStats(c *gin.Context) {
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no") // disable nginx buffering
 	c.Status(http.StatusOK)
-	c.Writer.Flush()
+	if s.flushSSE(c) != nil {
+		return
+	}
 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
-
-	ctx := c.Request.Context()
 
 	// Send an initial event immediately.
 	if done := s.sendStatsEvent(c, id); done {
@@ -62,7 +79,9 @@ func (s *Server) streamCampaignStats(c *gin.Context) {
 // sendStatsEvent fetches current stats and writes a single SSE data frame.
 // Returns true if the stream should end (terminal campaign status or write error).
 func (s *Server) sendStatsEvent(c *gin.Context, campaignID string) bool {
-	stats, err := s.buildCampaignStats(c.Request.Context(), campaignID)
+	read, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+	defer cancel()
+	stats, err := s.buildCampaignStats(read, campaignID)
 	if err != nil {
 		s.logger.Warn().Err(err).Str("campaign_id", campaignID).Msg("sse: failed to build stats")
 		return false // non-fatal, try again on next tick
@@ -77,25 +96,39 @@ func (s *Server) sendStatsEvent(c *gin.Context, campaignID string) bool {
 		return false
 	}
 
-	// Check for terminal status to send a done event.
 	terminal := isTerminalStatus(stats.Status)
 
-	if terminal {
-		_, _ = fmt.Fprintf(c.Writer, "event: done\ndata: %s\n\n", data)
-		c.Writer.Flush()
+	// Each frame has its own budget; the stream itself can remain open.
+	controller := sseController(c.Writer)
+	if err := controller.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return true
 	}
-
-	_, writeErr := fmt.Fprintf(c.Writer, "data: %s\n\n", data)
-	c.Writer.Flush()
-	return writeErr != nil
+	frame := "data: %s\n\n"
+	if terminal {
+		frame = "event: done\ndata: %s\n\n"
+	}
+	if _, err := fmt.Fprintf(c.Writer, frame, data); err != nil {
+		return true
+	}
+	return s.flushSSE(c) != nil || terminal
 }
 
-func isTerminalStatus(s model.CampaignStatus) bool {
-	switch s {
-	case model.CampaignFinished, model.CampaignFailed, model.CampaignStopped:
-		return true
-	default:
-		return false
+// ResponseController unwraps Gin and reports flush failures, including disconnects.
+func (s *Server) flushSSE(c *gin.Context) error {
+	controller := sseController(c.Writer)
+	if err := controller.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
 	}
+	c.Writer.WriteHeaderNow()
+	return controller.Flush()
+}
+
+func isTerminalStatus(s model.CampaignStatus) bool { return s.Terminal() }
+
+// Gin's Flush discards errors; control its underlying writer directly.
+func sseController(writer http.ResponseWriter) *http.ResponseController {
+	if wrapped, ok := writer.(interface{ Unwrap() http.ResponseWriter }); ok {
+		writer = wrapped.Unwrap()
+	}
+	return http.NewResponseController(writer)
 }

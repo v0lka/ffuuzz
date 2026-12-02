@@ -1,11 +1,12 @@
--- Clean existing data (user confirmed not important)
-DELETE FROM campaign_recordings;
-UPDATE findings SET seed_recording_id = NULL;
-DELETE FROM recordings;  -- cascades to exchanges
+BEGIN;
 
--- Add path column
+-- Legacy sessions may contain several endpoints. Retain their IDs, exchanges,
+-- and references; an empty path means the session's endpoint is unknown.
 ALTER TABLE recordings ADD COLUMN target_path TEXT NOT NULL DEFAULT '';
 
--- Unique constraint for find-or-create by endpoint
+-- Known endpoints stay unique. Legacy sessions can share an unknown path.
 CREATE UNIQUE INDEX idx_recordings_endpoint
-  ON recordings(target_scheme, target_host, target_port, target_path);
+  ON recordings(target_scheme, target_host, target_port, target_path)
+  WHERE target_path <> '';
+
+COMMIT;

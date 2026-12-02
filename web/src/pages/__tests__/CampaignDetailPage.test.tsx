@@ -1,18 +1,21 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen } from "@/test/test-utils";
+import { act, fireEvent, render, screen } from "@/test/test-utils";
 import userEvent from "@testing-library/user-event";
 import CampaignDetailPage from "@/pages/CampaignDetailPage";
+import { ApiClientError } from "@/api/client";
 
-// ── Route constant (MemoryRouter basename="/ui") ───────────────
+// Route constant (MemoryRouter basename="/ui")
+
+vi.mock("@/components/CampaignAnalysisJobs", () => ({ CampaignAnalysisJobs: () => <div>Batch analysis jobs</div> }));
 
 const ROUTE = { initialEntries: ["/ui"] };
 
-// ── Mutation fns ──────────────────────────────────────────────
+// Mutation fns
 
 const startMutate = vi.fn();
 const stopMutate = vi.fn();
 
-// ── Mock react-router-dom: override useParams ─────────────────
+// Mock react-router-dom: override useParams
 
 vi.mock("react-router-dom", async () => {
     const actual = await vi.importActual<typeof import("react-router-dom")>(
@@ -24,7 +27,7 @@ vi.mock("react-router-dom", async () => {
     };
 });
 
-// ── Mock hooks/queries ────────────────────────────────────────
+// Mock hooks/queries
 
 vi.mock("@/hooks/queries", async () => {
     const actual = await vi.importActual<typeof import("@/hooks/queries")>(
@@ -47,22 +50,21 @@ vi.mock("@/hooks/queries", async () => {
     };
 });
 
-// ── Mock useSSE ───────────────────────────────────────────────
+// Mock useSSE
 
-const streamResult = { isConnected: false, error: null };
+const streamResult = { isConnected: false, error: null, connectionState: "waiting" as const, retryAt: null, retry: vi.fn() };
 
 vi.mock("@/hooks/useSSE", () => ({
     useCampaignStream: vi.fn(() => streamResult),
 }));
 
-// ── Helpers ───────────────────────────────────────────────────
+// Helpers
 
 /** Minimal query-result-like object returned by react-query hooks */
 function qResult<T>(
     data: T,
     overrides?: Partial<{ isLoading: boolean; error: Error | null }>,
 ) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return { data, isLoading: false, error: null, ...overrides } as any;
 }
 
@@ -78,7 +80,7 @@ async function setupMocks() {
     };
 }
 
-// ── Fixtures ──────────────────────────────────────────────────
+// Fixtures
 
 const mockCampaign = {
     id: "c1",
@@ -115,7 +117,7 @@ const mockConfig = {
     triage: { confirm_runs: 1, enable_minimization: false },
 };
 
-// ── Tests ─────────────────────────────────────────────────────
+// Tests
 
 describe("CampaignDetailPage", () => {
     beforeEach(async () => {
@@ -127,12 +129,41 @@ describe("CampaignDetailPage", () => {
         mocks.useCampaignStats.mockReturnValue(qResult(null));
         mocks.useCampaignFindings.mockReturnValue(qResult([]));
         mocks.useCampaignStream.mockReturnValue({
+            ...streamResult,
             isConnected: false,
             error: null,
         });
     });
 
-    // ── 1. Loading state ──────────────────────────────────────
+    it("retains the report draft while campaign data is temporarily unavailable", async () => {
+        const mocks = await setupMocks();
+        const view = render(<CampaignDetailPage />, ROUTE);
+        await act(async () => {
+            fireEvent.click(screen.getByRole("button", { name: "Export report" }));
+        });
+        fireEvent.click(screen.getByText("Report headings and author"));
+        fireEvent.change(screen.getByLabelText("Report title"), { target: { value: "Retained campaign report" } });
+
+        mocks.useCampaign.mockReturnValue(qResult(undefined, { isLoading: true }));
+        await act(async () => { view.rerender(<CampaignDetailPage />); });
+        expect(screen.getByLabelText("Report title")).toHaveValue("Retained campaign report");
+
+        mocks.useCampaign.mockReturnValue(qResult(mockCampaign));
+        await act(async () => { view.rerender(<CampaignDetailPage />); });
+        expect(screen.getByLabelText("Report title")).toHaveValue("Retained campaign report");
+        expect(screen.getByRole("button", { name: "Download report" })).toBeEnabled();
+        expect(startMutate).not.toHaveBeenCalled();
+        expect(stopMutate).not.toHaveBeenCalled();
+    });
+
+    it("disables Start when the current campaign selection is empty", async () => {
+        const { useCampaign } = await setupMocks();
+        useCampaign.mockReturnValue(qResult({ ...mockCampaign, recording_ids: undefined, recording_revision: "a".repeat(64) }));
+        render(<CampaignDetailPage />, ROUTE);
+        expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();
+        expect(screen.getByRole("link", { name: "Choose recordings" })).toHaveAttribute("href", "/ui/campaigns/c1/edit#campaign-edit-recordings");
+    });
+
 
     it("shows loading spinner when campaign is loading", async () => {
         const { useCampaign } = await setupMocks();
@@ -148,13 +179,12 @@ describe("CampaignDetailPage", () => {
         expect(screen.queryByText("Test Campaign")).not.toBeInTheDocument();
     });
 
-    // ── 2. Error state ────────────────────────────────────────
 
     it("shows error when campaign not found", async () => {
         const { useCampaign } = await setupMocks();
         useCampaign.mockReturnValue(
             qResult(undefined as never, {
-                error: new Error("not found"),
+                error: new ApiClientError(404, { error: "NOT_FOUND", message: "Missing campaign", request_id: "campaign-missing" }),
             }),
         );
 
@@ -163,21 +193,18 @@ describe("CampaignDetailPage", () => {
         expect(screen.getByText("Campaign not found")).toBeInTheDocument();
     });
 
-    // ── 3. Campaign name ──────────────────────────────────────
 
     it("renders campaign name", () => {
         render(<CampaignDetailPage />, ROUTE);
         expect(screen.getByText("Test Campaign")).toBeInTheDocument();
     });
 
-    // ── 4. Status badge ───────────────────────────────────────
 
     it("renders campaign status badge", () => {
         render(<CampaignDetailPage />, ROUTE);
         expect(screen.getByText("CREATED")).toBeInTheDocument();
     });
 
-    // ── 5. Start button when CREATED ─────────────────────────
 
     it('shows "Start" button when status is CREATED', () => {
         render(<CampaignDetailPage />, ROUTE);
@@ -186,7 +213,6 @@ describe("CampaignDetailPage", () => {
         ).toBeInTheDocument();
     });
 
-    // ── 6. No Start button when RUNNING ──────────────────────
 
     it('hides "Start" button when status is RUNNING', async () => {
         const { useCampaign } = await setupMocks();
@@ -199,7 +225,6 @@ describe("CampaignDetailPage", () => {
         ).not.toBeInTheDocument();
     });
 
-    // ── 7. Stop button when RUNNING ──────────────────────────
 
     it('shows "Stop" button when status is RUNNING', async () => {
         const { useCampaign } = await setupMocks();
@@ -212,7 +237,16 @@ describe("CampaignDetailPage", () => {
         ).toBeInTheDocument();
     });
 
-    // ── 8. Clicking Start calls startMutation.mutate ──────────
+
+    it("offers explicit ML repair after a rejected start even without saved config metadata", async () => {
+        const mocks = await setupMocks(), queries = await import("@/hooks/queries");
+        mocks.useCampaignConfig.mockReturnValue(qResult(undefined));
+        vi.mocked(queries.useStartCampaign).mockReturnValueOnce(qResult(undefined, { error: new ApiClientError(409, { error: "ML_PAUSED", message: "ML is paused", request_id: "paused-start" }) }));
+        render(<CampaignDetailPage />, ROUTE);
+        expect(screen.getByRole("link", { name: "Review and disable saved ML settings" })).toHaveAttribute("href", "/ui/campaigns/c1/edit");
+        expect(screen.getAllByRole("alert").some(node => node.textContent?.includes("paused-start"))).toBe(true);
+        expect(startMutate).not.toHaveBeenCalled();
+    });
 
     it("clicking Start calls startMutation.mutate with campaign id", async () => {
         render(<CampaignDetailPage />, ROUTE);
@@ -223,24 +257,22 @@ describe("CampaignDetailPage", () => {
         expect(startMutate).toHaveBeenCalledWith("c1");
     });
 
-    // ── 9. Tab switching – Config tab ────────────────────────
 
-    it("switches to Config tab and renders JsonViewer", async () => {
+    it("opens saved configuration in Parameters", async () => {
         render(<CampaignDetailPage />, ROUTE);
 
-        const configTab = screen.getByRole("tab", { name: /config/i });
+        const configTab = screen.getByRole("tab", { name: /parameters/i });
         await userEvent.click(configTab);
 
         // JsonViewer renders a Collapse button when expanded by default
-        expect(screen.getByText("Collapse")).toBeInTheDocument();
+        expect(await screen.findByText("Collapse")).toBeInTheDocument();
     });
 
-    // ── 10. Info tab shows recording links ───────────────────
 
-    it("shows recording links on Info tab", async () => {
+    it("shows recording links in Parameters", async () => {
         render(<CampaignDetailPage />, ROUTE);
 
-        const infoTab = screen.getByRole("tab", { name: /info/i });
+        const infoTab = screen.getByRole("tab", { name: /parameters/i });
         await userEvent.click(infoTab);
 
         expect(
@@ -251,7 +283,6 @@ describe("CampaignDetailPage", () => {
         ).toBeInTheDocument();
     });
 
-    // ── 11. No findings yet ──────────────────────────────────
 
     it('shows "No findings yet" when findings tab is active and list is empty', () => {
         render(<CampaignDetailPage />, ROUTE);
@@ -260,7 +291,6 @@ describe("CampaignDetailPage", () => {
         expect(screen.getByText("No findings yet")).toBeInTheDocument();
     });
 
-    // ── 12. No SSE indicator when not active ─────────────────
 
     it("does not show SSE indicator when status is not active", () => {
         render(<CampaignDetailPage />, ROUTE);
@@ -269,12 +299,32 @@ describe("CampaignDetailPage", () => {
         expect(screen.queryByText("Reconnecting")).not.toBeInTheDocument();
     });
 
-    // ── 13. SSE Live indicator when RUNNING and connected ────
+
+    // Preparation feedback stays separate from replay traffic and retains backend diagnostics.
+    it("explains LLM preparation during Starting without an automatic start request", async () => {
+        const mocks = await setupMocks();
+        mocks.useCampaign.mockReturnValue(qResult({ ...mockCampaign, status: "STARTING" }));
+        mocks.useCampaignConfig.mockReturnValue(qResult({ ...mockConfig, mutations: { ...mockConfig.mutations, llm: { enabled: true } } }));
+        render(<CampaignDetailPage />, ROUTE);
+        expect(screen.getByText(/LLM mutation payloads must be prepared/)).toHaveTextContent("before any target traffic");
+        expect(startMutate).not.toHaveBeenCalled(); expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+    });
+
+    it("preserves the startup error code and request ID alongside preparation guidance", async () => {
+        const mocks = await setupMocks();
+        mocks.useCampaignConfig.mockReturnValue(qResult({ ...mockConfig, mutations: { ...mockConfig.mutations, llm: { enabled: true } } }));
+        const queries = await import("@/hooks/queries");
+        vi.mocked(queries.useStartCampaign).mockReturnValueOnce(qResult(undefined, { error: new ApiClientError(400, { error: "START_FAILED", message: "LLM mutation plan invalid", request_id: "preparation-start" }) }));
+        render(<CampaignDetailPage />, ROUTE);
+        expect(screen.getByRole("alert")).toHaveTextContent("START_FAILED"); expect(screen.getByRole("alert")).toHaveTextContent("preparation-start");
+        expect(screen.getByText(/LLM mutation payloads must be prepared/)).toHaveTextContent("rejected plan stops startup"); expect(startMutate).not.toHaveBeenCalled();
+    });
 
     it('shows SSE "Live" indicator when isConnected and status is RUNNING', async () => {
         const { useCampaign, useCampaignStream } = await setupMocks();
         useCampaign.mockReturnValue(qResult(mockRunningCampaign));
         useCampaignStream.mockReturnValue({
+            ...streamResult,
             isConnected: true,
             error: null,
         });
@@ -284,3 +334,15 @@ describe("CampaignDetailPage", () => {
         expect(screen.getByText("Live")).toBeInTheDocument();
     });
 });
+
+    it("resumes stats polling when an active campaign loses its stream", async () => {
+        const mocks = await setupMocks();
+        mocks.useCampaign.mockReturnValue(qResult(mockRunningCampaign));
+        mocks.useCampaignStream.mockReturnValue({ ...streamResult, isConnected: true, connectionState: "live" });
+        const view = render(<CampaignDetailPage />, ROUTE);
+        expect(mocks.useCampaignStats).toHaveBeenLastCalledWith("c1", false, false);
+        mocks.useCampaignStream.mockReturnValue({ ...streamResult, isConnected: false, error: null });
+        view.rerender(<CampaignDetailPage />);
+        expect(mocks.useCampaignStats).toHaveBeenLastCalledWith("c1", true, 5000);
+        expect(mocks.useCampaignFindings).toHaveBeenLastCalledWith("c1", { limit: 20, offset: 0 }, 2000);
+    });

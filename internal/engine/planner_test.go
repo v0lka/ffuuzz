@@ -224,20 +224,6 @@ func TestPlanner_Snapshot(t *testing.T) {
 	}
 }
 
-func TestPlanner_LastPickedKey(t *testing.T) {
-	seeds := []model.RecordingSession{
-		makeSession([2]string{"GET", "/api/only"}),
-	}
-	p, err := NewEndpointPlanner(seeds, nil, 0, 1)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	k, _ := p.Pick()
-	if got := p.LastPickedKey(); got != k {
-		t.Errorf("LastPickedKey() = %v, want %v", got, k)
-	}
-}
-
 func TestPlanner_Concurrency(t *testing.T) {
 	seeds := []model.RecordingSession{
 		makeSession(

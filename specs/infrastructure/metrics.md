@@ -1,106 +1,58 @@
-# Prometheus Metrics
+# Prometheus metrics
 
-## Responsibility
+## Ownership and exposure
 
-Defines and registers all Prometheus metrics for the ffuuzz proxy and engine. Uses a custom (non-global) `prometheus.Registry` to avoid polluting the default registry. All metrics are registered at package `init()` time via a panic-on-duplicate strategy.
+`internal/metrics` owns Prometheus collectors; CLI constructs one runtime gatherer
+with `RegistryWithCorpus(recordingStore, database)`. REST exposes it at `/metrics`
+through the existing access policy. Shared process event counters use a custom
+registry; corpus and infrastructure snapshots belong to their runtime.
 
-## Key Files
+## Corpus availability
 
-| File | Role |
-|------|------|
-| `internal/metrics/metrics.go` | All metric definitions, `init()` registration, `Registry()` accessor |
+`ffuuzz_corpus_size` is the committed recording count. A successful empty corpus
+publishes size `0` and `ffuuzz_corpus_collection_success 1`. An unavailable count
+publishes only `ffuuzz_corpus_collection_success 0`; no false zero or stale count
+is emitted. Independent metrics remain available. The strict HTTP handler still
+rejects unrelated registry/encoding failures. Count reads retain a two-second
+budget, one-second success/failure cache and coalescing of concurrent scrapes.
 
-## Core Types
+Changing source availability does not change the meaning of Prometheus `up`:
+`up=1` means a valid exposition was served, not that every data source is healthy.
+Deploy the source-availability alerts in
+[`docs/examples/prometheus-alerts.yml`](../../docs/examples/prometheus-alerts.yml).
+SQL error strings, DSNs and local paths never enter metric values or labels.
 
-```go
-// Registry returns the custom Prometheus registry with all ffuuzz metrics.
-func Registry() *prometheus.Registry
-```
+## Infrastructure snapshots
 
-There is no exported struct — the registry is a package-level variable exposed via `Registry()`.
+`db.Database.PoolStats` reads local `sql.DB.Stats` without borrowing a connection
+or probing replica readiness. Fixed `pool` labels are `data`, `control`, `replica`;
+unconfigured pools are omitted. Exported metrics are:
 
-## Metric Catalog (11 total)
+- `ffuuzz_db_pool_in_use`, `ffuuzz_db_pool_max_open` (gauges).
+- `ffuuzz_db_pool_wait_count_total`, `ffuuzz_db_pool_wait_seconds_total` (counters).
 
-### Engine Metrics
+Interpret saturation together with growth of waits. Cumulative wait time is
+seconds, not the latest query latency. Only counters from the same pool lifetime
+are comparable.
 
-| Variable | Type | Name | Labels | Description |
-|----------|------|------|--------|-------------|
-| `TestsTotal` | Counter | `ffuuzz_tests_total` | — | Total number of fuzz tests executed |
-| `FindingsTotal` | CounterVec | `ffuuzz_findings_total` | `type` | Total number of findings by anomaly type |
-| `RequestDuration` | Histogram | `ffuuzz_request_duration_seconds` | — | Histogram of upstream request durations in seconds |
-| `CorpusSize` | Gauge | `ffuuzz_corpus_size` | — | Current number of recording sessions in the corpus |
+The existing single-statement `StorageUsage` read supplies used/max rows and
+logical bytes for `data` and `control_operations`, and rows only for
+`run_controls`. Families are `ffuuzz_storage_rows`, `ffuuzz_storage_max_rows`,
+`ffuuzz_storage_logical_bytes`, `ffuuzz_storage_max_logical_bytes`, labelled by
+fixed `budget` values. Run controls have no byte budget; no zero byte capacity
+is invented. These are logical accounting values, not physical disk usage.
 
-### Certificate Cache Metrics
+Quota snapshots have the same two-second read budget and one-second coalesced
+cache. Failure publishes `ffuuzz_storage_collection_success 0` and omits quota
+samples while keeping local pool statistics and independent counters. This first
+set does not claim coverage of every per-task/inference/control budget or queue.
 
-| Variable | Type | Name | Labels | Description |
-|----------|------|------|--------|-------------|
-| `CertCacheHits` | Counter | `ffuuzz_cert_cache_hits_total` | — | Certificate LRU cache hits |
-| `CertCacheMisses` | Counter | `ffuuzz_cert_cache_misses_total` | — | Certificate LRU cache misses |
-| `CertCacheEvictions` | Counter | `ffuuzz_cert_cache_evictions_total` | — | Certificate LRU cache evictions |
+## Existing event metrics
 
-### Error Metrics
+The process registry retains tests/findings counters with bounded method/endpoint
+labels, upstream request duration histogram, acknowledged capture attempts and
+results, certificate cache hits/misses/evictions, certificate/CONNECT errors and
+endpoint collapses/merges. Existing category and cardinality bounds remain.
 
-| Variable | Type | Name | Labels | Description |
-|----------|------|------|--------|-------------|
-| `ConnectErrors` | CounterVec | `ffuuzz_connect_errors_total` | `error_class` | CONNECT/hijack errors by error class |
-| `CertErrors` | Counter | `ffuuzz_cert_errors_total` | — | Certificate generation or storage errors |
-
-### Endpoint Metrics
-
-| Variable | Type | Name | Labels | Description |
-|----------|------|------|--------|-------------|
-| `EndpointCollapses` | Counter | `ffuuzz_endpoint_collapses_total` | — | Total endpoint pattern collapses detected |
-| `EndpointMerges` | Counter | `ffuuzz_endpoint_merges_total` | — | Total recording merges from endpoint collapses |
-
-## Public API
-
-### `Registry() *prometheus.Registry`
-
-Returns the custom `prometheus.Registry` containing all ffuuzz metrics. This is used by the API server to expose metrics at `/metrics` without exposing the Go runtime's default metrics.
-
-## Initialization
-
-All 11 metrics are registered in a package-level `init()` function:
-
-```go
-func init() {
-    collectors := []prometheus.Collector{
-        TestsTotal, FindingsTotal, RequestDuration, CorpusSize,
-        CertCacheHits, CertCacheMisses, CertCacheEvictions,
-        ConnectErrors, CertErrors, EndpointCollapses, EndpointMerges,
-    }
-    for _, c := range collectors {
-        if err := reg.Register(c); err != nil {
-            panic("failed to register Prometheus metric: " + err.Error())
-        }
-    }
-}
-```
-
-## Configuration
-
-**Bucket configuration**: `RequestDuration` uses `prometheus.DefBuckets` (default buckets: 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s).
-
-**Label values for `FindingsTotal.type`**: Populated at runtime with `model.FindingType` values (TIMEOUT, SERVER_ERROR, LATENCY_REGRESSION, REGEX_MATCH).
-
-**Label values for `ConnectErrors.error_class`**: Set at runtime by the MITM proxy for CONNECT/hijack failures. Values include error type strings from the proxy's error handling.
-
-## Invariants
-
-- The custom registry is NOT the global default. `prometheus.DefaultRegisterer` is not used.
-- Duplicate metric registration panics at `init()` time (fail-fast). This catches metric name collisions at startup, not at runtime.
-- All metrics use `ffuuzz_` prefix to namespace them within a shared Prometheus deployment.
-- `FindingsTotal` and `ConnectErrors` are `CounterVec` with label dimensions — label values are set at increment time.
-- Metrics are never unregistered. They live for the lifetime of the process.
-
-## Dependencies
-
-| Package | Used for |
-|---------|----------|
-| `github.com/prometheus/client_golang/prometheus` | Counter, CounterVec, Histogram, Gauge, Registry |
-
-## Related
-
-- [`config.md`](config.md) — application configuration that drives metric collection behavior
-- [`../architecture/security-model.md`](../architecture/security-model.md) — certificate metrics usage in CertStore
-- [`../architecture/layers.md`](../architecture/layers.md) — infrastructure layer classification
+No scrape executes commands, flushes queues, performs cleanup, starts work or
+modifies quota state. No new registry manager or background polling loop is used.

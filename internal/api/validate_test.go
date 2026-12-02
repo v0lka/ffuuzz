@@ -9,7 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func TestValidateUUID(t *testing.T) {
+func TestRequireUUIDParamValidation(t *testing.T) {
 	tests := []struct {
 		name  string
 		input string
@@ -27,8 +27,10 @@ func TestValidateUUID(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := validateUUID(tt.input); got != tt.want {
-				t.Errorf("validateUUID(%q) = %v, want %v", tt.input, got, tt.want)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Params = gin.Params{{Key: "id", Value: tt.input}}
+			if _, got := requireUUIDParam(c, "id"); got != tt.want {
+				t.Errorf("requireUUIDParam(%q) accepted=%v, want %v", tt.input, got, tt.want)
 			}
 		})
 	}
@@ -74,136 +76,16 @@ func TestRequireUUIDParam(t *testing.T) {
 	})
 }
 
-func TestValidateEnumParam(t *testing.T) {
-	allowed := []string{"ALPHA", "BETA", "GAMMA"}
-	tests := []struct {
-		name  string
-		value string
-		want  bool
-	}{
-		{"empty passes", "", true},
-		{"valid first", "ALPHA", true},
-		{"valid last", "GAMMA", true},
-		{"invalid", "DELTA", false},
-		{"lowercase", "alpha", false},
-		{"sql injection", "'; DROP TABLE", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := validateEnumParam(tt.value, allowed); got != tt.want {
-				t.Errorf("validateEnumParam(%q) = %v, want %v", tt.value, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestValidateScheme(t *testing.T) {
-	tests := []struct {
-		name  string
-		input string
-		want  bool
-	}{
-		{"http", "http", true},
-		{"https", "https", true},
-		{"ftp", "ftp", false},
-		{"file", "file", false},
-		{"empty", "", false},
-		{"HTTP uppercase", "HTTP", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := validateScheme(tt.input); got != tt.want {
-				t.Errorf("validateScheme(%q) = %v, want %v", tt.input, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestValidatePort(t *testing.T) {
-	tests := []struct {
-		name string
-		port int
-		want bool
-	}{
-		{"zero", 0, false},
-		{"one", 1, true},
-		{"http", 80, true},
-		{"https", 443, true},
-		{"max", 65535, true},
-		{"over max", 65536, false},
-		{"negative", -1, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := validatePort(tt.port); got != tt.want {
-				t.Errorf("validatePort(%d) = %v, want %v", tt.port, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestValidateStringLen(t *testing.T) {
-	tests := []struct {
-		name   string
-		input  string
-		maxLen int
-		want   bool
-	}{
-		{"within", "hello", 10, true},
-		{"at limit", "hello", 5, true},
-		{"over limit", "hello!", 5, false},
-		{"empty", "", 0, true},
-		{"empty with limit", "", 10, true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := validateStringLen(tt.input, tt.maxLen); got != tt.want {
-				t.Errorf("validateStringLen(%q, %d) = %v, want %v", tt.input, tt.maxLen, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestEscapeLikePattern(t *testing.T) {
-	tests := []struct {
-		name  string
-		input string
-		want  string
-	}{
-		{"no specials", "/api/v1", "/api/v1"},
-		{"percent", "100%", `100\%`},
-		{"underscore", "my_table", `my\_table`},
-		{"backslash", `path\to`, `path\\to`},
-		{"all specials", `a%b_c\d`, `a\%b\_c\\d`},
-		{"empty", "", ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := escapeLikePattern(tt.input); got != tt.want {
-				t.Errorf("escapeLikePattern(%q) = %q, want %q", tt.input, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestIsPathContained(t *testing.T) {
-	tests := []struct {
-		name   string
-		base   string
-		target string
-		want   bool
-	}{
-		{"normal subpath", "/data/artifacts", "/data/artifacts/campaign1/file.json", true},
-		{"traversal escape", "/data/artifacts", "/data/artifacts/../../../etc/passwd", false},
-		{"absolute escape", "/data/artifacts", "/etc/passwd", false},
-		{"exact base", "/data/artifacts", "/data/artifacts", false}, // base itself is not "under" base
-		{"sibling dir", "/data/artifacts", "/data/artifacts2/file.json", false},
-		{"clean needed", "/data/artifacts", "/data/artifacts/./campaign1/../campaign1/file.json", true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := isPathContained(tt.base, tt.target); got != tt.want {
-				t.Errorf("isPathContained(%q, %q) = %v, want %v", tt.base, tt.target, got, tt.want)
+// Every valid spelling yields the same path identity for storage and task lookup.
+func TestRequireUUIDParamNormalizesAliases(t *testing.T) {
+	const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	for _, alias := range []string{strings.ToUpper(id), "urn:uuid:" + id, "{" + id + "}", strings.ReplaceAll(id, "-", "")} {
+		t.Run(alias, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Params = gin.Params{{Key: "id", Value: alias}}
+			if got, ok := requireUUIDParam(c, "id"); !ok || got != id {
+				t.Fatal("path UUID was not normalized", got, ok)
 			}
 		})
 	}

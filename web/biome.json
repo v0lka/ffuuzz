@@ -1,0 +1,42 @@
+{
+    "$schema": "https://biomejs.dev/schemas/2.6.2/schema.json",
+    "files": {
+        "includes": [
+            "src/**/*.ts",
+            "src/**/*.tsx",
+            "biome.json",
+            "!src/types/control-api.generated.ts",
+            "!src/**/__tests__/**",
+            "!src/test/**"
+        ]
+    },
+    "linter": {
+        "rules": {
+            "preset": "none",
+            "correctness": {
+                "useHookAtTopLevel": "error"
+            }
+        }
+    },
+    "formatter": {
+        "indentStyle": "space",
+        "indentWidth": 4,
+        "lineWidth": 120,
+        "includes": ["**", "!src/components/CampaignDataset.tsx"]
+    },
+    "assist": {
+        "enabled": false
+    },
+    "overrides": [
+        {
+            "includes": ["src/hooks/queries.ts"],
+            "linter": {
+                "rules": {
+                    "correctness": {
+                        "useExhaustiveDependencies": "error"
+                    }
+                }
+            }
+        }
+    ]
+}

@@ -87,10 +87,10 @@ func TestIntensityTracker_RecordApplication_MultiplePrefixes(t *testing.T) {
 		"primitive:bitflip",
 		"seq:drop",
 	})
-	// seq is not in operatorPrefixes, so it won't be tracked
+	// Sequence applications participate in adaptive tracking too.
 	m := tracker.GetMultiplier("seq")
-	if m != 1.0 {
-		t.Errorf("untracked operator should return 1.0, got %f", m)
+	if m != 1.5 {
+		t.Errorf("sequence operator should receive exploration multiplier 1.5, got %f", m)
 	}
 }
 

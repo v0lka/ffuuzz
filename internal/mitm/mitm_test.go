@@ -765,30 +765,68 @@ func TestShutdown_WithServer(t *testing.T) {
 		Logger:        zerolog.Nop(),
 	})
 
-	// Pre-assign the server field to avoid the race between
-	// ListenAndServe writing p.server and Shutdown reading it.
-	proxy.server = &http.Server{
-		Addr:    addr,
-		Handler: proxy,
-	}
-
+	// Exercise production construction, including its connection ownership hook.
+	done := make(chan error, 1)
 	go func() {
-		_ = proxy.server.ListenAndServe()
+		_, err := proxy.ListenAndServe()
+		done <- err
 	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = proxy.Shutdown(ctx)
+	})
 
-	// Wait for server to be listening
+	// Wait for the production listener without changing its callback.
+	listening := false
 	for i := 0; i < 50; i++ {
-		conn, err := net.Dial("tcp", addr)
+		conn, err := net.DialTimeout("tcp", addr, 20*time.Millisecond)
 		if err == nil {
 			_ = conn.Close()
+			listening = true
 			break
+		}
+		select {
+		case err := <-done:
+			t.Fatal("production listener failed", err)
+		default:
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	proxy.mu.Lock()
+	srv := proxy.server
+	proxy.mu.Unlock()
+	if !listening || srv == nil || srv.Addr != addr || srv.Handler != proxy ||
+		srv.ReadHeaderTimeout != 10*time.Second || srv.ReadTimeout != 30*time.Second ||
+		srv.WriteTimeout != 30*time.Second || srv.IdleTimeout != 120*time.Second || srv.ConnState == nil {
+		t.Fatal("production listener configuration changed")
+	}
 
-	err = proxy.Shutdown(context.Background())
-	if err != nil {
+	// The actual hook must close unclaimed sockets within the drain deadline.
+	silent, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	srv.ConnState(silent, http.StateNew)
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	if err := proxy.Shutdown(ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
+	}
+	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatal("production connection hook did not close an unclaimed socket", err)
+	}
+	select {
+	case err := <-done:
+		if err != http.ErrServerClosed {
+			t.Fatal("listener did not stop cleanly", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("production listener did not exit")
+	}
+	if _, err := proxy.ListenAndServe(); err != http.ErrServerClosed {
+		t.Fatal("shutdown reopened listener admission", err)
 	}
 }
 

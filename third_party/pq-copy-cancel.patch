@@ -1,0 +1,813 @@
+--- a/conn.go
++++ b/conn.go
+@@ -1,3 +1,5 @@
++// FFUUZZ local modifications: connection lifetime, retries and COPY rollback; see ../PQ-PATCH.md.
++
+ package pq
+ 
+ import (
+@@ -5,6 +7,7 @@
+ 	"context"
+ 	"crypto/md5"
+ 	"crypto/sha256"
++	"crypto/tls"
+ 	"database/sql"
+ 	"database/sql/driver"
+ 	"encoding/binary"
+@@ -47,6 +50,7 @@
+ // Compile time validation that our types implement the expected interfaces
+ var (
+ 	_ driver.Driver             = Driver{}
++	_ driver.DriverContext      = Driver{}
+ 	_ driver.ConnBeginTx        = (*conn)(nil)
+ 	_ driver.ConnPrepareContext = (*conn)(nil)
+ 	_ driver.Execer             = (*conn)(nil) //lint:ignore SA1019 x
+@@ -82,6 +86,11 @@
+ 	return Open(name)
+ }
+ 
++// OpenConnector lets database/sql pass each caller's context to a new connection.
++func (d Driver) OpenConnector(name string) (driver.Connector, error) {
++	return NewConnector(name)
++}
++
+ // Parameters sent by PostgreSQL on startup.
+ type parameterStatus struct {
+ 	serverVersion                            int
+@@ -157,6 +166,7 @@
+ 
+ type conn struct {
+ 	c         net.Conn
++	transport net.Conn // Original socket, before TLS wraps protocol I/O.
+ 	buf       *bufio.Reader
+ 	namei     int
+ 	scratch   [512]byte
+@@ -179,6 +189,7 @@
+ 	secretKey           []byte              // Cancellation key for CancelRequest messages.
+ 	pid                 int                 // Cancellation PID.
+ 	inProgress          atomic.Bool         // This connection is in the middle of a processing a request.
++	copyReader          atomic.Bool         // COPY still owns response framing and transaction status.
+ 	noticeHandler       func(*Error)        // If not nil, notices will be synchronously sent here
+ 	notificationHandler func(*Notification) // If not nil, notifications will be synchronously sent here
+ 	gss                 GSS                 // GSSAPI context
+@@ -246,18 +257,7 @@
+ func (c *Connector) open(ctx context.Context) (*conn, error) {
+ 	tsa := c.cfg.TargetSessionAttrs
+ restartAll:
+-	var (
+-		errs []error
+-		app  = func(err error, cfg Config) bool {
+-			if err != nil {
+-				if debugProto {
+-					fmt.Fprintln(os.Stderr, "CONNECT  (error)", err)
+-				}
+-				errs = append(errs, fmt.Errorf("connecting to %s:%d: %w", cfg.Host, cfg.Port, err))
+-			}
+-			return err != nil
+-		}
+-	)
++	var errs []error
+ 	for _, cfg := range c.cfg.hosts() {
+ 		mode := cfg.SSLMode
+ 	restartHost:
+@@ -270,56 +270,26 @@
+ 		cn.cfg.Password = pgpass.PasswordFromPgpass(cn.cfg.Passfile, cn.cfg.User, cn.cfg.Password,
+ 			cn.cfg.Host, strconv.Itoa(int(cn.cfg.Port)), cn.cfg.Database)
+ 
+-		var err error
+-		cn.c, err = dial(ctx, c.dialer, cn.cfg)
+-		if app(err, cfg) {
+-			continue
+-		}
+-
+-		err = cn.ssl(cn.cfg, mode)
+-		if err != nil && mode == SSLModePrefer {
+-			mode = SSLModeDisable
++		fallback, err := cn.connect(ctx, tsa)
++		if err == nil {
++			return cn, nil
++		}
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++		if fallback != "" {
++			mode = fallback
+ 			goto restartHost
+ 		}
+-		if app(err, cfg) {
+-			if cn.c != nil {
+-				_ = cn.c.Close()
+-			}
+-			continue
+-		}
+-
+-		cn.buf = bufio.NewReader(cn.c)
+-		err = cn.startup(cn.cfg)
+-		if err != nil && mode == SSLModeAllow {
+-			mode = SSLModeRequire
+-			goto restartHost
+-		}
+-		if app(err, cfg) {
+-			_ = cn.c.Close()
+-			continue
+-		}
+-
+-		// Reset the deadline, in case one was set (see dial)
+-		if cn.cfg.ConnectTimeout > 0 {
+-			err := cn.c.SetDeadline(time.Time{})
+-			if app(err, cfg) {
+-				_ = cn.c.Close()
+-				continue
+-			}
+-		}
+-
+-		err = cn.checkTSA(tsa)
+-		if app(err, cfg) {
+-			_ = cn.c.Close()
+-			continue
+-		}
+-
+-		return cn, nil
++		if debugProto {
++			fmt.Fprintln(os.Stderr, "CONNECT  (error)", err)
++		}
++		errs = append(errs, fmt.Errorf("connecting to %s:%d: %w", cfg.Host, cfg.Port, err))
+ 	}
+ 
+ 	// target_session_attrs=prefer-standby is treated as standby in checkTSA; we
+ 	// ran out of hosts so none are on standby. Clear the setting and try again.
+-	if c.cfg.TargetSessionAttrs == TargetSessionAttrsPreferStandby {
++	if tsa == TargetSessionAttrsPreferStandby {
+ 		tsa = TargetSessionAttrsAny
+ 		goto restartAll
+ 	}
+@@ -332,16 +302,64 @@
+ 	return nil, fmt.Errorf("pq: could not connect to any of the hosts:\n%w", errors.Join(errs...))
+ }
+ 
++func (cn *conn) connect(ctx context.Context, tsa TargetSessionAttrs) (fallback SSLMode, err error) {
++	if cn.cfg.ConnectTimeout > 0 {
++		var cancel context.CancelFunc
++		ctx, cancel = context.WithTimeout(ctx, cn.cfg.ConnectTimeout)
++		defer cancel()
++	}
++	socket, err := dial(ctx, cn.dialer, cn.cfg)
++	if err != nil {
++		return "", err
++	}
++	cn.c, cn.transport = socket, socket
++
++	// Watch the raw socket through TLS, authentication and target-session checks.
++	closed := make(chan struct{})
++	stop := context.AfterFunc(ctx, func() {
++		_ = socket.Close()
++		close(closed)
++	})
++	defer func() {
++		stopped := stop()
++		if !stopped {
++			<-closed
++		}
++		if cause := ctx.Err(); cause != nil {
++			err = cause
++		}
++		if stopped && err != nil {
++			_ = socket.Close()
++		}
++	}()
++
++	if err := cn.ssl(cn.cfg, cn.cfg.SSLMode); err != nil {
++		if cn.cfg.SSLMode == SSLModePrefer {
++			return SSLModeDisable, err
++		}
++		return "", err
++	}
++	cn.buf = bufio.NewReader(cn.c)
++	if err := cn.startup(cn.cfg); err != nil {
++		if cn.cfg.SSLMode == SSLModeAllow {
++			return SSLModeRequire, err
++		}
++		return "", err
++	}
++	return "", cn.checkTSA(tsa)
++}
++
+ func (cn *conn) getBool(query string) (bool, error) {
+ 	res, err := cn.simpleQuery(query)
+ 	if err != nil {
+ 		return false, err
+ 	}
+-	defer res.Close()
+-
+ 	v := make([]driver.Value, 1)
+-	err = res.Next(v)
+-	if err != nil {
++	if err := res.Next(v); err != nil {
++		return false, err
++	}
++	// A row alone does not prove the target-session probe completed.
++	if err := res.Close(); err != nil {
+ 		return false, err
+ 	}
+ 
+@@ -351,10 +369,6 @@
+ 	case bool:
+ 		return vv, nil
+ 	case string:
+-		vv, ok := v[0].(string)
+-		if !ok {
+-			return false, err
+-		}
+ 		return vv == "on", nil
+ 	}
+ }
+@@ -429,34 +443,19 @@
+ }
+ 
+ func dial(ctx context.Context, d Dialer, cfg Config) (net.Conn, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
+ 	network, address := cfg.network()
+-
+-	// Zero or not specified means wait indefinitely.
+-	if cfg.ConnectTimeout > 0 {
+-		// connect_timeout should apply to the entire connection establishment
+-		// procedure, so we both use a timeout for the TCP connection
+-		// establishment and set a deadline for doing the initial handshake. The
+-		// deadline is then reset after startup() is done.
+-		var (
+-			deadline = time.Now().Add(cfg.ConnectTimeout)
+-			conn     net.Conn
+-			err      error
+-		)
+-		if dctx, ok := d.(DialerContext); ok {
+-			ctx, cancel := context.WithTimeout(ctx, cfg.ConnectTimeout)
+-			defer cancel()
+-			conn, err = dctx.DialContext(ctx, network, address)
+-		} else {
+-			conn, err = d.DialTimeout(network, address, cfg.ConnectTimeout)
+-		}
+-		if err != nil {
+-			return nil, err
+-		}
+-		err = conn.SetDeadline(deadline)
+-		return conn, err
+-	}
+ 	if dctx, ok := d.(DialerContext); ok {
+ 		return dctx.DialContext(ctx, network, address)
++	}
++	if deadline, ok := ctx.Deadline(); ok {
++		remaining := time.Until(deadline)
++		if remaining <= 0 {
++			return nil, context.DeadlineExceeded
++		}
++		return d.DialTimeout(network, address, remaining)
+ 	}
+ 	return d.Dial(network, address)
+ }
+@@ -503,6 +502,7 @@
+ 
+ func (cn *conn) closeTxn() {
+ 	if finish := cn.txnFinish; finish != nil {
++		cn.txnFinish = nil
+ 		finish()
+ 	}
+ }
+@@ -510,7 +510,7 @@
+ func (cn *conn) Commit() error {
+ 	defer cn.closeTxn()
+ 	if err := cn.err.get(); err != nil {
+-		return err
++		return cn.operationError(err)
+ 	}
+ 	if err := cn.checkIsInTransaction(true); err != nil {
+ 		return err
+@@ -545,8 +545,14 @@
+ 
+ func (cn *conn) Rollback() error {
+ 	defer cn.closeTxn()
++	// COPY owns a response reader; rollback must discard it before ordinary SQL.
++	if cn.inProgress.Load() || cn.copyReader.Load() {
++		cn.err.set(driver.ErrBadConn)
++		_ = cn.closeTransport()
++		return driver.ErrBadConn
++	}
+ 	if err := cn.err.get(); err != nil {
+-		return err
++		return cn.operationError(err)
+ 	}
+ 
+ 	err := cn.rollback()
+@@ -751,11 +757,22 @@
+ 	}
+ }
+ 
+-func (cn *conn) prepareTo(q, stmtName string) (*stmt, error) {
++func (cn *conn) prepareTo(q, stmtName string) (_ *stmt, err error) {
+ 	if debugProto {
+ 		fmt.Fprintln(os.Stderr, "         START conn.prepareTo")
+ 		defer fmt.Fprintln(os.Stderr, "         END conn.prepareTo")
+ 	}
++	// Parse, Describe and Sync alone cannot execute the statement.
++	defer func() {
++		switch cause := err.(type) {
++		case *connectionLostError:
++			err = &safeRetryError{Err: cause}
++		case *Error:
++			if cause.Fatal() {
++				err = &safeRetryError{Err: cause}
++			}
++		}
++	}()
+ 
+ 	st := &stmt{cn: cn, name: stmtName}
+ 
+@@ -769,7 +786,7 @@
+ 	b.string(st.name)
+ 
+ 	b.next(proto.Sync)
+-	err := cn.send(b)
++	err = cn.send(b)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -814,6 +831,9 @@
+ }
+ 
+ func (cn *conn) Close() error {
++	if cn.err.get() != nil {
++		return cn.closeTransport()
++	}
+ 	// Don't go through send(); ListenerConn relies on us not scribbling on the
+ 	// scratch buffer of this connection.
+ 	err := cn.sendSimpleMessage(proto.Terminate)
+@@ -1014,10 +1034,14 @@
+ 	}
+ 
+ 	n, err := cn.c.Write(m.wrap())
+-	if err != nil && n == 0 {
+-		err = &safeRetryError{Err: err}
+-	}
+-	return err
++	if err == nil {
++		return nil
++	}
++	// TLS counts completed plaintext records, not bytes sent on the socket.
++	if _, encrypted := cn.c.(*tls.Conn); n == 0 && !encrypted {
++		return &safeRetryError{Err: err}
++	}
++	return cn.connectionLost(err)
+ }
+ 
+ func (cn *conn) sendStartupPacket(m *writeBuf) error {
+@@ -1142,7 +1166,7 @@
+ 	for {
+ 		t, err := cn.recvMessage(r)
+ 		if err != nil {
+-			return 0, err
++			return 0, cn.connectionLost(err)
+ 		}
+ 
+ 		switch t {
+--- a/conn_go18.go
++++ b/conn_go18.go
+@@ -6,22 +6,26 @@
+ 	"database/sql/driver"
+ 	"fmt"
+ 	"io"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/lib/pq/internal/proto"
+ )
+ 
+-const watchCancelDialContextTimeout = 10 * time.Second
++const watchCancelDialContextTimeout = time.Second
+ 
+ // Implement the "QueryerContext" interface
+ func (cn *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
+ 	finish := cn.watchCancel(ctx)
+ 	r, err := cn.query(query, args)
+ 	if err != nil {
+ 		if finish != nil {
+ 			finish()
+ 		}
+-		return nil, err
++		return nil, cn.operationError(err)
+ 	}
+ 	r.finish = finish
+ 	return r, nil
+@@ -29,6 +33,9 @@
+ 
+ // Implement the "ExecerContext" interface
+ func (cn *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
+ 	list := make([]driver.Value, len(args))
+ 	for i, nv := range args {
+ 		list[i] = nv.Value
+@@ -38,19 +45,27 @@
+ 		defer finish()
+ 	}
+ 
+-	return cn.Exec(query, list)
++	result, err := cn.Exec(query, list)
++	return result, cn.operationError(err)
+ }
+ 
+ // Implement the "ConnPrepareContext" interface
+ func (cn *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
+ 	if finish := cn.watchCancel(ctx); finish != nil {
+ 		defer finish()
+ 	}
+-	return cn.Prepare(query)
++	statement, err := cn.Prepare(query)
++	return statement, cn.operationError(err)
+ }
+ 
+ // Implement the "ConnBeginTx" interface
+ func (cn *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
+ 	var mode string
+ 	switch sql.IsolationLevel(opts.Isolation) {
+ 	case sql.LevelDefault:
+@@ -72,21 +87,29 @@
+ 		mode += " READ WRITE"
+ 	}
+ 
++	// BEGIN can block before database/sql receives a transaction.
++	finish := cn.watchCancel(ctx)
+ 	tx, err := cn.begin(mode)
+ 	if err != nil {
+-		return nil, err
+-	}
+-	cn.txnFinish = cn.watchCancel(ctx)
++		if finish != nil {
++			finish()
++		}
++		return nil, cn.operationError(err)
++	}
++	cn.txnFinish = finish
+ 	return tx, nil
+ }
+ 
+ func (cn *conn) Ping(ctx context.Context) error {
++	if err := ctx.Err(); err != nil {
++		return err
++	}
+ 	if finish := cn.watchCancel(ctx); finish != nil {
+ 		defer finish()
+ 	}
+ 	rows, err := cn.simpleQuery(";")
+ 	if err != nil {
+-		return driver.ErrBadConn
++		return cn.operationError(driver.ErrBadConn)
+ 	}
+ 	_ = rows.Close()
+ 	return nil
+@@ -94,54 +117,76 @@
+ 
+ func (cn *conn) watchCancel(ctx context.Context) func() {
+ 	if done := ctx.Done(); done != nil {
+-		finished := make(chan struct{}, 1)
++		finished, exited := make(chan struct{}), make(chan struct{})
++		var state atomic.Uint32 // 0: active, 1: finished, 2: cancellation owns the socket.
+ 		go func() {
++			defer close(exited)
+ 			select {
+ 			case <-done:
+-				select {
+-				case finished <- struct{}{}:
+-				default:
+-					// We raced with the finish func, let the next query handle this with the
+-					// context.
++				if !state.CompareAndSwap(0, 2) {
+ 					return
+ 				}
+-
+-				// Set the connection state to bad so it does not get reused.
++				// Abort the raw socket before any best-effort network cancellation.
+ 				cn.err.set(ctx.Err())
+-
+-				// At this point the function level context is canceled,
+-				// so it must not be used for the additional network
+-				// request to cancel the query.
+-				// Create a new context to pass into the dial.
+-				ctxCancel, cancel := context.WithTimeout(context.Background(), watchCancelDialContextTimeout)
++				_ = cn.closeTransport()
++				request, cancel := context.WithTimeout(context.Background(), watchCancelDialContextTimeout)
+ 				defer cancel()
+-
+-				_ = cn.cancel(ctxCancel)
++				_ = cn.cancel(request)
+ 			case <-finished:
+ 			}
+ 		}()
+ 		return func() {
+-			select {
+-			case <-finished:
+-				cn.err.set(ctx.Err())
+-				_ = cn.Close()
+-			case finished <- struct{}{}:
++			if state.CompareAndSwap(0, 1) {
++				close(finished)
+ 			}
++			// A completed lease never leaves a watcher that can affect its successor.
++			<-exited
+ 		}
+ 	}
+ 	return nil
++}
++
++func (cn *conn) closeTransport() error {
++	if cn.transport != nil {
++		return cn.transport.Close()
++	}
++	return cn.c.Close()
++}
++
++// An interrupted effect must not become ErrBadConn and trigger an automatic retry.
++func (cn *conn) operationError(err error) error {
++	if err != nil {
++		switch cause := cn.err.getForNext(); cause {
++		case context.Canceled, context.DeadlineExceeded:
++			return cause
++		}
++	}
++	return err
+ }
+ 
+ func (cn *conn) cancel(ctx context.Context) error {
+ 	// Use a copy since a new connection is created here. This is necessary
+ 	// because cancel is called from a goroutine in watchCancel.
+ 	cfg := cn.cfg.Clone()
++	if cfg.ConnectTimeout > 0 {
++		var cancel context.CancelFunc
++		ctx, cancel = context.WithTimeout(ctx, cfg.ConnectTimeout)
++		defer cancel()
++	}
+ 
+ 	c, err := dial(ctx, cn.dialer, cfg)
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer func() { _ = c.Close() }()
++	// Bound TLS negotiation, writes and acknowledgement reads as well as dialing.
++	aborted := make(chan struct{})
++	stop := context.AfterFunc(ctx, func() { _ = c.Close(); close(aborted) })
++	defer func() {
++		if !stop() {
++			<-aborted
++		}
++		_ = c.Close()
++	}()
+ 
+ 	cn2 := conn{c: c}
+ 	err = cn2.ssl(cfg, cfg.SSLMode)
+@@ -158,19 +203,22 @@
+ 	}
+ 
+ 	// Read until EOF to ensure that the server received the cancel.
+-	_, err = io.Copy(io.Discard, c)
++	_, err = io.Copy(io.Discard, cn2.c)
+ 	return err
+ }
+ 
+ // Implement the "StmtQueryContext" interface
+ func (st *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+-	finish := st.watchCancel(ctx)
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	finish := st.cn.watchCancel(ctx)
+ 	r, err := st.query(args)
+ 	if err != nil {
+ 		if finish != nil {
+ 			finish()
+ 		}
+-		return nil, err
++		return nil, st.cn.operationError(err)
+ 	}
+ 	r.finish = finish
+ 	return r, nil
+@@ -178,11 +226,14 @@
+ 
+ // Implement the "StmtExecContext" interface
+ func (st *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+-	if finish := st.watchCancel(ctx); finish != nil {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	if finish := st.cn.watchCancel(ctx); finish != nil {
+ 		defer finish()
+ 	}
+ 	if err := st.cn.err.get(); err != nil {
+-		return nil, err
++		return nil, st.cn.operationError(err)
+ 	}
+ 
+ 	err := st.exec(args)
+@@ -192,35 +243,3 @@
+ 	res, _, err := st.cn.readExecuteResponse("simple query")
+ 	return res, st.cn.handleError(err)
+ }
+-
+-// watchCancel is implemented on stmt in order to not mark the parent conn as bad
+-func (st *stmt) watchCancel(ctx context.Context) func() {
+-	if done := ctx.Done(); done != nil {
+-		finished := make(chan struct{})
+-		go func() {
+-			select {
+-			case <-done:
+-				// At this point the function level context is canceled, so it
+-				// must not be used for the additional network request to cancel
+-				// the query. Create a new context to pass into the dial.
+-				ctxCancel, cancel := context.WithTimeout(context.Background(), watchCancelDialContextTimeout)
+-				defer cancel()
+-
+-				_ = st.cancel(ctxCancel)
+-				finished <- struct{}{}
+-			case <-finished:
+-			}
+-		}()
+-		return func() {
+-			select {
+-			case <-finished:
+-			case finished <- struct{}{}:
+-			}
+-		}
+-	}
+-	return nil
+-}
+-
+-func (st *stmt) cancel(ctx context.Context) error {
+-	return st.cn.cancel(ctx)
+-}
+--- a/connector.go
++++ b/connector.go
+@@ -207,7 +207,7 @@
+ }
+ 
+ // Connect returns a connection to the database using the fixed configuration of
+-// this Connector. Context is not used.
++// this Connector. Context governs connection establishment.
+ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) { return c.open(ctx) }
+ 
+ // Dialer allows change the dialer used to open connections.
+--- a/copy.go
++++ b/copy.go
+@@ -71,6 +71,7 @@
+ 				resErr = errBinaryCopyNotSupported
+ 				break awaitCopyInResponse
+ 			}
++			cn.copyReader.Store(true)
+ 			go ci.resploop()
+ 			return ci, nil
+ 		case proto.CopyOutResponse:
+@@ -131,13 +132,17 @@
+ }
+ 
+ func (ci *copyin) resploop() {
++	// ReadyForQuery's header is not proof that COPY released its reader or status.
++	defer func() {
++		ci.cn.copyReader.Store(false)
++		ci.done <- true
++	}()
+ 	for {
+ 		var r readBuf
+ 		t, err := ci.cn.recvMessage(&r)
+ 		if err != nil {
+ 			ci.setBad(driver.ErrBadConn)
+-			ci.setError(err)
+-			ci.done <- true
++			ci.setError(ci.cn.handleError(err))
+ 			return
+ 		}
+ 		switch t {
+@@ -154,7 +159,6 @@
+ 			}
+ 		case proto.ReadyForQuery:
+ 			ci.cn.processReadyForQuery(&r)
+-			ci.done <- true
+ 			return
+ 		case proto.ErrorResponse:
+ 			err := parseError(&r, "")
+@@ -162,7 +166,6 @@
+ 		default:
+ 			ci.setBad(driver.ErrBadConn)
+ 			ci.setError(fmt.Errorf("unknown response during CopyIn: %q", t))
+-			ci.done <- true
+ 			return
+ 		}
+ 	}
+@@ -173,7 +176,7 @@
+ }
+ 
+ func (ci *copyin) getBad() error {
+-	return ci.cn.err.get()
++	return ci.cn.operationError(ci.cn.err.get())
+ }
+ 
+ func (ci *copyin) err() error {
+@@ -270,6 +273,24 @@
+ 	return driver.RowsAffected(0), nil
+ }
+ 
++// Individual COPY writes and final flushes may have a shorter context than the transaction.
++func (ci *copyin) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	if finish := ci.cn.watchCancel(ctx); finish != nil {
++		defer finish()
++	}
++	values := make([]driver.Value, len(args))
++	for i, arg := range args {
++		values[i] = arg.Value
++	}
++	result, err := ci.Exec(values)
++	return result, ci.cn.operationError(err)
++}
++
++var _ driver.StmtExecContext = (*copyin)(nil)
++
+ // CopyData inserts a raw string into the COPY stream. The insert is
+ // asynchronous and CopyData can return errors from previous CopyData calls to
+ // the same COPY stmt.
+@@ -278,6 +299,9 @@
+ // errors from pending data, since Stmt.Close() doesn't return errors
+ // to the user.
+ func (ci *copyin) CopyData(ctx context.Context, line string) (driver.Result, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
+ 	if ci.closed {
+ 		return nil, errCopyInClosed
+ 	}
+--- a/error.go
++++ b/error.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"database/sql/driver"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net"
+@@ -289,6 +290,24 @@
+ 	return b.String()
+ }
+ 
++type connectionLostError struct{ cause error }
++
++func (e *connectionLostError) Error() string { return "pq: connection lost: " + e.cause.Error() }
++func (e *connectionLostError) Unwrap() error {
++	// A custom transport's error cannot authorize a SQL retry.
++	if errors.Is(e.cause, driver.ErrBadConn) {
++		return nil
++	}
++	return e.cause
++}
++
++// Invalidate the session without asking database/sql to replay the operation.
++func (cn *conn) connectionLost(cause error) error {
++	err := &connectionLostError{cause: cause}
++	cn.err.set(err)
++	return err
++}
++
+ func (cn *conn) handleError(reported error, query ...string) error {
+ 	switch err := reported.(type) {
+ 	case nil:
+@@ -304,11 +323,11 @@
+ 			reported = err
+ 		}
+ 		if err.Fatal() {
+-			reported = driver.ErrBadConn
++			cn.err.set(err)
+ 		}
+ 	case error:
+ 		if err == io.EOF || err == io.ErrUnexpectedEOF || err.Error() == "remote error: handshake failure" {
+-			reported = driver.ErrBadConn
++			reported = cn.connectionLost(err)
+ 		}
+ 	default:
+ 		cn.err.set(driver.ErrBadConn)
+@@ -320,5 +339,5 @@
+ 	if reported == driver.ErrBadConn {
+ 		cn.err.set(driver.ErrBadConn)
+ 	}
+-	return reported
+-}
++	return cn.operationError(reported)
++}

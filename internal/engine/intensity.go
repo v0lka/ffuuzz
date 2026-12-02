@@ -6,7 +6,7 @@ import (
 )
 
 // operatorPrefixes maps known operator name prefixes for intensity tracking.
-var operatorPrefixes = []string{"uri", "header", "json", "param", "primitive"}
+var operatorPrefixes = []string{"uri", "header", "json", "param", "primitive", "seq", "xml", "multipart", "auth", "cors", "encoding", "schema", "graphql", "grammar", "llm"}
 
 // IntensityTracker maintains per-operator finding/productivity statistics
 // and computes adaptive intensity multipliers for campaign mutation.

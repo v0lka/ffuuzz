@@ -9,15 +9,20 @@ FFUUZZ must intercept and record HTTPS traffic to capture realistic API interact
 The tool also needs to handle high connection volumes during recording — potentially hundreds of CONNECT requests per second to different hostnames, each requiring a unique TLS certificate.
 
 ## Decision
-Generate a root CA certificate on first run and persist it to disk (`cert_dir`). For each intercepted hostname, generate a leaf certificate signed by the root CA on demand. Cache leaf certificates in an in-memory LRU cache with `singleflight` deduplication to prevent concurrent certificate generation for the same hostname.
+Generate a root CA certificate on first run and persist it to disk (`cert_dir`). For each intercepted hostname, generate a leaf certificate signed by the root CA on demand. Leaf certificates and private keys are not written to disk. Cache them in an in-memory LRU cache with `singleflight` deduplication to prevent concurrent certificate generation for the same hostname.
 
 **Certificate configuration**:
-- Root CA: RSA 2048-bit key, valid 10 years, persisted to `cert_dir`
-- Leaf certificates: RSA 2048-bit key, valid 1 year, Subject CN = hostname, DNS SAN = hostname
+- Generated root CA: RSA 2048-bit key, valid 10 years, persisted to `cert_dir` by default; an existing valid CA/key pair is reused
+- Leaf certificates: RSA 2048-bit key, valid up to 1 year within the root CA's validity period, Subject CN = hostname, DNS SAN for hostnames or IP SAN for IP addresses
 - LRU cache: configurable size (default 1000 entries)
 - `singleflight.Group.Do()` prevents duplicate generation under concurrent requests
 
-**Memory-only mode**: When `-cert-memory-only` is set, certificates are not persisted to disk. Cache evictions permanently lose the certificate, requiring regeneration.
+**Memory-only mode**: When `-cert-memory-only` is set, the root CA and its private
+key are created in memory instead of loading or saving the pair in `cert_dir`.
+The next process creates a new root CA, so trust in a previous root does not
+automatically apply. Leaf certificates and their keys use the same in-memory LRU
+in both modes; an evicted leaf is regenerated on demand. See
+[certificate persistence and backup](../../docs/backup-restore.md).
 
 ## Consequences
 
@@ -30,10 +35,10 @@ Generate a root CA certificate on first run and persist it to disk (`cert_dir`).
 
 ### Negative
 - Users must manually trust the generated root CA in their browser/OS to avoid TLS warnings
-- Root CA private key is stored on disk — file system permissions are the only protection
+- By default, the root CA private key is stored on disk and requires private file system permissions
 - Each new hostname incurs RSA key generation overhead (mitigated by singleflight and LRU cache)
 - The root CA is valid for 10 years — if compromised, it can impersonate any hostname
-- Memory-only mode requires regeneration on cache eviction if the same hostname is visited again
+- Leaf cache eviction requires regeneration in either mode; memory-only additionally changes the root CA at the next process start
 
 ## Alternatives Considered
 

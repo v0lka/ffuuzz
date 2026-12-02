@@ -8,95 +8,26 @@ This document defines the rules all other spec files follow. Every agent working
 
 ## File Organization
 
-```
-specs/
-├── META.md                          ← you are here
-├── INDEX.md                         ← task → spec mapping, full directory
-├── WORKFLOW.md                      ← step-by-step development workflows
-│
-├── architecture/                    ← system-level concerns (layers, data flow, security)
-│   ├── layers.md
-│   ├── data-flow.md
-│   └── security-model.md
-│
-├── domains/                         ← conceptual areas of functionality
-│   ├── traffic-capture/
-│   │   ├── README.md
-│   │   ├── mitm.md
-│   │   ├── recorder.md
-│   │   └── endpoint.md
-│   ├── fuzzing-engine/
-│   │   ├── README.md
-│   │   ├── engine.md
-│   │   ├── mutate.md
-│   │   ├── replayer.md
-│   │   └── corpus.md
-│   ├── anomaly-detection.md
-│   ├── triage.md
-│   ├── campaign-management.md
-│   └── recordings.md
-│
-├── contracts/                       ← interface boundaries between layers
-│   ├── cli-infrastructure.md
-│   ├── api-engine.md
-│   ├── api-db.md
-│   ├── proxy-recorder.md
-│   ├── engine-replayer.md
-│   └── engine-stores.md
-│
-└── decisions/                       ← architecture decision records
-    ├── _template.md
-    ├── 001-go-monolith-embedded-spa.md
-    ├── 002-postgresql-persistence.md
-    ├── 003-mitm-tls-interception.md
-    └── 004-mutation-fuzzing-approach.md
-│
-├── infrastructure/                  ← infrastructure component specs
-│   ├── config.md
-│   ├── llm-providers.md
-│   └── metrics.md
-│
-└── utility/                         ← utility package specs
-    ├── httputil.md
-    ├── diff.md
-    └── report.md
-```
+Use [INDEX.md](INDEX.md) for the directory and task map, and
+[WORKFLOW.md](WORKFLOW.md) for development steps. Place a specification according
+to its purpose.
+
+| Directory | Purpose |
+| --- | --- |
+| `architecture/` | Guarantees and boundaries that span the application |
+| `domains/` | Behavior and invariants of individual features |
+| `contracts/` | Interfaces and data exchanged between components |
+| `decisions/` | Accepted decisions, their rationale and alternatives |
+| `infrastructure/` | Configuration and runtime infrastructure |
+| `utility/` | Shared helper behavior |
 
 ## Layer Architecture
 
-FFUUZZ follows a strict 4-layer architecture:
-
-```
-┌─────────────────────────────────────────────┐
-│  BOUNDARY                                    │
-│  cli/  api/                                  │
-│  ─ External interfaces, composition root     │
-├─────────────────────────────────────────────┤
-│  DOMAIN                                      │
-│  model/  engine/  mutate/  anomaly/          │
-│  triage/  corpus/  endpoint/                 │
-│  ─ Pure business logic, no infrastructure    │
-├─────────────────────────────────────────────┤
-│  INFRASTRUCTURE                              │
-│  db/  mitm/  recorder/  replayer/            │
-│  store/  config/  metrics/                   │
-│  ─ Technical capabilities, I/O              │
-├─────────────────────────────────────────────┤
-│  UTILITY                                     │
-│  logging/  httputil/  diff/  report/         │
-│  ─ Zero-dep cross-cutting helpers            │
-└─────────────────────────────────────────────┘
-```
-
-**Import rules** (invariants):
-- **model/** has zero internal dependencies. Every other package may import it.
-- **Utility** packages (`logging`, `httputil`, `diff`, `report`) have zero internal dependencies.
-- **Domain** packages depend only on `model` and utility packages.
-- **Infrastructure** packages depend on `model`, utility, and domain packages at their interfaces.
-- **Boundary** packages depend on everything and wire the application together.
-- Reverse dependencies (infrastructure → boundary, domain → infrastructure, utility → domain) are forbidden.
-
-The canonical composition root is `internal/cli/serve.go:runServe()`. All dependency wiring for the `serve` command happens there.
+The canonical dependency, composition and lifetime rules live in
+[`architecture/layers.md`](architecture/layers.md). Dependency directions are
+checked recursively by `internal/app/architecture_test.go`. Consult that
+specification before changing imports, consumer-owned ports or runtime ownership. Cross-page frontend state
+and navigation guarantees live in [`architecture/frontend.md`](architecture/frontend.md).
 
 ## Spec Types and Templates
 
@@ -247,25 +178,7 @@ ASCII or step-by-step showing how data crosses this boundary.
 
 ### 5. ADR (`decisions/NNN-title.md`)
 
-Architecture Decision Record.
-
-**Template** (see `decisions/_template.md`):
-
-```markdown
-# ADR-NNN: Title
-
-## Status
-Proposed | Accepted | Deprecated | Superseded by ADR-NNN
-
-## Context
-The problem we were solving. Relevant constraints. Technology landscape.
-
-## Decision
-What we chose and why.
-
-## Consequences
-What got easier. What got harder. Trade-offs we accept.
-```
+Use the [Architecture Decision Record template](decisions/_template.md).
 
 ## Conventions
 
@@ -282,11 +195,12 @@ Not observations ("we use X for Y") or aspirations ("we should do X"). Invariant
 
 | Term | Definition |
 |------|------------|
-| **Recording / Session** | A captured HTTP conversation with one or more exchanges. Model type: `model.RecordingSession`. |
+| **Recording / Session** | A set of independent HTTP examples or an explicitly ordered scenario. Model type: `model.RecordingSession`. |
 | **Exchange** | A single request/response pair within a recording. Model type: `model.Exchange`. |
-| **Campaign** | A fuzzing run with target, mutation config, anomaly detectors, and triage settings. Model type: `model.Campaign`. |
+| **Campaign** | A saved fuzzing configuration and input selection. Model type: `model.Campaign`. |
+| **Campaign run** | One execution of a campaign with its own input identity, configuration snapshot, seed and outcome. Model type: `model.CampaignRun`. |
 | **Seed** | A recording session used as input to the fuzzing engine. Workers mutate exchanges from seeds. |
-| **Baseline** | P50 latency per endpoint computed from recorded traffic. Used by latency detector. |
+| **Baseline** | A control observation or aggregate used for comparison. Captured traffic metadata is advisory; comparative detection uses live controls, and persisted baseline history has separate freshness rules. |
 | **Finding** | A confirmed or unconfirmed anomaly discovered during fuzzing. Model type: `model.Finding`. |
 | **Artifact** | A JSON file containing the full payload to reproduce a finding. Stored in the artifact directory. |
 | **Endpoint** | A normalized HTTP path pattern (e.g., `/api/users/{_}`). Path parameters are collapsed to `{_}`. |
@@ -298,12 +212,16 @@ Not observations ("we use X for Y") or aspirations ("we should do X"). Invariant
 
 ### Cross-References
 
-Link to other spec files using relative paths from the specs root:
-- `[layers.md](architecture/layers.md)` — from a file in `specs/` root
-- `[engine.md](engine.md)` — from a sibling file in the same directory
-- `[README.md](../traffic-capture/README.md)` — from a file in `domains/fuzzing-engine/`
+Resolve Markdown file links relative to the directory containing the document,
+not the repository root. For example, from this file use
+[layers.md](architecture/layers.md) or [campaigns.go](../internal/api/campaigns.go).
+From `specs/domains/fuzzing-engine/`, a source link starts with `../../../internal/`;
+from `docs/`, it starts with `../internal/`.
 
-When referencing source code, use the pattern `[file.go](internal/package/file.go:line)` for the first reference in a section, then `file.go:L` for subsequent references.
+Keep example-only link syntax inside code spans. Standard Markdown file targets
+do not use editor-specific `:line` suffixes; state the relevant symbol or line
+in prose when needed. When a historical source is removed, retain its path as
+code and identify a verified Git revision instead of leaving a broken live link.
 
 ### Key Files: Path Verification
 
@@ -337,8 +255,8 @@ Specs do not have version numbers. They are living documents that always reflect
 ## Relationship to Other Documentation
 
 - **`README.md`** — project overview for humans. Less detailed than specs, more marketing-oriented.
-- **`docs/`** — user-facing guides, educational content, formal specification in Russian. Not agent-oriented.
+- **`docs/`** — user and contributor guides, backup and restore procedures, and example alert rules.
 - **`specs/`** — agent-oriented system documentation. Deterministic, structured, code-derived.
-- **`.qoder/rules/`** — agent behaviour rules (how to work). Not about what the system does.
+- **`AGENTS.md`** — repository conventions for coding agents.
 
 When information exists in both `docs/` and `specs/`, specs are authoritative for agents because they are code-derived and maintained alongside code changes.

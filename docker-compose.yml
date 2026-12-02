@@ -1,12 +1,13 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine3.24@sha256:1758b87430847848ff5a71cbdd898c7a21e469166c3e25244940f05ea97800ad
     environment:
       POSTGRES_USER: ffuuzz
-      POSTGRES_PASSWORD: ffuuzz
+      POSTGRES_PASSWORD: ${DB_PASS:?Set DB_PASS in .env before starting PostgreSQL}
       POSTGRES_DB: ffuuzz
     ports:
-      - "5432:5432"
+      # Restrict database access to this machine.
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:

@@ -26,36 +26,6 @@ func newTestDB(t *testing.T) (*sqlx.DB, sqlmock.Sqlmock) {
 	return sqlx.NewDb(db, "sqlmock"), mock
 }
 
-func TestArtifactStore_Create_Success(t *testing.T) {
-	db, mock := newTestDB(t)
-	s := NewArtifactStore(db, zerolog.Nop())
-
-	mock.ExpectExec("INSERT INTO artifacts").
-		WithArgs("art-1", "find-1", "/tmp/art.json", sqlmock.AnyArg(), int64(1024)).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-
-	err := s.Create(context.Background(), model.Artifact{
-		ID: "art-1", FindingID: "find-1", FilePath: "/tmp/art.json",
-		CreatedAt: time.Now(), SizeBytes: 1024,
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
-func TestArtifactStore_Create_Error(t *testing.T) {
-	db, mock := newTestDB(t)
-	s := NewArtifactStore(db, zerolog.Nop())
-
-	mock.ExpectExec("INSERT INTO artifacts").
-		WillReturnError(errors.New("db error"))
-
-	err := s.Create(context.Background(), model.Artifact{ID: "art-1"})
-	if err == nil {
-		t.Fatal("expected error")
-	}
-}
-
 func TestArtifactStore_GetByFindingID_Found(t *testing.T) {
 	db, mock := newTestDB(t)
 	s := NewArtifactStore(db, zerolog.Nop())
@@ -187,7 +157,7 @@ func TestCampaignStore_Create_BeginError(t *testing.T) {
 func campaignColumns() []string {
 	return []string{
 		"id", "name", "status", "created_at", "updated_at",
-		"started_at", "finished_at", "config", "tests_done", "findings_total",
+		"started_at", "finished_at", "config", "tests_done", "findings_total", "recording_ids",
 	}
 }
 
@@ -199,15 +169,10 @@ func TestCampaignStore_GetByID_Found(t *testing.T) {
 	cfg := `{"target":{"base_url":"http://example.com"}}`
 
 	rows := sqlmock.NewRows(campaignColumns()).
-		AddRow("camp-1", "test", "RUNNING", now, now, nil, nil, []byte(cfg), 42, 3)
+		AddRow("camp-1", "test", "RUNNING", now, now, nil, nil, []byte(cfg), 42, 3, "{rec-1,rec-2}")
 	mock.ExpectQuery("SELECT .+ FROM campaigns WHERE id").
 		WithArgs("camp-1").
 		WillReturnRows(rows)
-
-	recRows := sqlmock.NewRows([]string{"recording_id"}).AddRow("rec-1").AddRow("rec-2")
-	mock.ExpectQuery("SELECT recording_id FROM campaign_recordings").
-		WithArgs("camp-1").
-		WillReturnRows(recRows)
 
 	c, err := s.GetByID(context.Background(), "camp-1")
 	if err != nil {
@@ -255,20 +220,16 @@ func TestCampaignStore_GetByID_Error(t *testing.T) {
 	}
 }
 
-func TestCampaignStore_GetByID_RecordingIDsError(t *testing.T) {
+func TestCampaignStore_GetByID_RecordingIDsScanError(t *testing.T) {
 	db, mock := newTestDB(t)
 	s := NewCampaignStore(db, zerolog.Nop())
 
 	now := time.Now().UTC()
 	rows := sqlmock.NewRows(campaignColumns()).
-		AddRow("camp-1", "test", "RUNNING", now, now, nil, nil, []byte(`{}`), 0, 0)
+		AddRow("camp-1", "test", "RUNNING", now, now, nil, nil, []byte(`{}`), 0, 0, "{invalid-array")
 	mock.ExpectQuery("SELECT .+ FROM campaigns WHERE id").
 		WithArgs("camp-1").
 		WillReturnRows(rows)
-	mock.ExpectQuery("SELECT recording_id FROM campaign_recordings").
-		WithArgs("camp-1").
-		WillReturnError(errors.New("db error"))
-
 	_, err := s.GetByID(context.Background(), "camp-1")
 	if err == nil {
 		t.Fatal("expected error")
@@ -281,8 +242,8 @@ func TestCampaignStore_List_NoFilter(t *testing.T) {
 
 	now := time.Now().UTC()
 	rows := sqlmock.NewRows(campaignColumns()).
-		AddRow("camp-1", "first", "RUNNING", now, now, nil, nil, []byte(`{}`), 10, 1).
-		AddRow("camp-2", "second", "FINISHED", now, now, nil, nil, []byte(`{}`), 20, 2)
+		AddRow("camp-1", "first", "RUNNING", now, now, nil, nil, []byte(`{}`), 10, 1, "{rec-1}").
+		AddRow("camp-2", "second", "FINISHED", now, now, nil, nil, []byte(`{}`), 20, 2, "{}")
 	mock.ExpectQuery("SELECT .+ FROM campaigns ORDER BY").
 		WithArgs(50, 0).
 		WillReturnRows(rows)
@@ -294,6 +255,12 @@ func TestCampaignStore_List_NoFilter(t *testing.T) {
 	if len(list) != 2 {
 		t.Fatalf("expected 2 campaigns, got %d", len(list))
 	}
+	if len(list[0].RecordingIDs) != 1 || list[0].RecordingIDs[0] != "rec-1" {
+		t.Fatal("campaign recording links were lost", list[0].RecordingIDs)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCampaignStore_List_WithFilter(t *testing.T) {
@@ -302,7 +269,7 @@ func TestCampaignStore_List_WithFilter(t *testing.T) {
 
 	now := time.Now().UTC()
 	rows := sqlmock.NewRows(campaignColumns()).
-		AddRow("camp-1", "first", "RUNNING", now, now, nil, nil, []byte(`{}`), 10, 1)
+		AddRow("camp-1", "first", "RUNNING", now, now, nil, nil, []byte(`{}`), 10, 1, "{}")
 	mock.ExpectQuery("SELECT .+ FROM campaigns WHERE status").
 		WithArgs("RUNNING", 50, 0).
 		WillReturnRows(rows)
@@ -313,6 +280,9 @@ func TestCampaignStore_List_WithFilter(t *testing.T) {
 	}
 	if len(list) != 1 {
 		t.Fatalf("expected 1 campaign, got %d", len(list))
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -421,27 +391,27 @@ func TestCampaignStore_UpdateStatus_Error(t *testing.T) {
 	}
 }
 
-func TestCampaignStore_IncrementStats_Success(t *testing.T) {
+func TestCampaignStore_IncrementTests_Success(t *testing.T) {
 	db, mock := newTestDB(t)
 	s := NewCampaignStore(db, zerolog.Nop())
 
 	mock.ExpectExec("UPDATE campaigns SET tests_done").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
-	err := s.IncrementStats(context.Background(), "camp-1", 5, 1)
+	err := s.IncrementTests(context.Background(), "camp-1", 5)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
-func TestCampaignStore_IncrementStats_Error(t *testing.T) {
+func TestCampaignStore_IncrementTests_Error(t *testing.T) {
 	db, mock := newTestDB(t)
 	s := NewCampaignStore(db, zerolog.Nop())
 
 	mock.ExpectExec("UPDATE campaigns SET tests_done").
 		WillReturnError(errors.New("db error"))
 
-	err := s.IncrementStats(context.Background(), "camp-1", 5, 1)
+	err := s.IncrementTests(context.Background(), "camp-1", 5)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -460,8 +430,12 @@ func TestFindingStore_Create_Success(t *testing.T) {
 	db, mock := newTestDB(t)
 	s := NewFindingStore(db, zerolog.Nop())
 
+	mock.ExpectBegin()
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO findings").
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
 
 	err := s.Create(context.Background(), model.Finding{
 		ID: "find-1", CampaignID: "camp-1", Type: model.FindingTimeout,
@@ -477,8 +451,12 @@ func TestFindingStore_Create_WithSeedRecording(t *testing.T) {
 	db, mock := newTestDB(t)
 	s := NewFindingStore(db, zerolog.Nop())
 
+	mock.ExpectBegin()
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO findings").
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
 
 	err := s.Create(context.Background(), model.Finding{
 		ID: "find-1", CampaignID: "camp-1", Type: model.FindingServerError,
@@ -493,8 +471,12 @@ func TestFindingStore_Create_Error(t *testing.T) {
 	db, mock := newTestDB(t)
 	s := NewFindingStore(db, zerolog.Nop())
 
+	mock.ExpectBegin()
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO findings").
 		WillReturnError(errors.New("db error"))
+	mock.ExpectRollback()
 
 	err := s.Create(context.Background(), model.Finding{ID: "find-1"})
 	if err == nil {
@@ -618,27 +600,27 @@ func TestFindingStore_ExistsBySignature_Error(t *testing.T) {
 	}
 }
 
-func TestFindingStore_UpdateReproduceStatus_Success(t *testing.T) {
+func TestFindingStore_CompleteReproduction_Success(t *testing.T) {
 	db, mock := newTestDB(t)
 	s := NewFindingStore(db, zerolog.Nop())
 
 	mock.ExpectExec("UPDATE findings SET reproduce_status").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
-	err := s.UpdateReproduceStatus(context.Background(), "find-1", "RUNNING", 3)
+	err := s.CompleteReproduction(context.Background(), model.ReproductionAttempt{ID: "attempt", FindingID: "find-1", Status: model.ReproduceConfirmed})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
-func TestFindingStore_UpdateReproduceStatus_Error(t *testing.T) {
+func TestFindingStore_CompleteReproduction_Error(t *testing.T) {
 	db, mock := newTestDB(t)
 	s := NewFindingStore(db, zerolog.Nop())
 
 	mock.ExpectExec("UPDATE findings SET reproduce_status").
 		WillReturnError(errors.New("db error"))
 
-	err := s.UpdateReproduceStatus(context.Background(), "find-1", "RUNNING", 3)
+	err := s.CompleteReproduction(context.Background(), model.ReproductionAttempt{ID: "attempt", FindingID: "find-1", Status: model.ReproduceConfirmed})
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -696,36 +678,6 @@ func TestFindingStore_UpdateStatus_UnconfirmedError(t *testing.T) {
 	}
 }
 
-func TestFindingStore_UpdateFindingGroup_Success(t *testing.T) {
-	db, mock := newTestDB(t)
-	s := NewFindingStore(db, zerolog.Nop())
-
-	findingID := "find-1"
-	groupID := "group-1"
-
-	mock.ExpectExec("UPDATE findings SET group_id").
-		WithArgs(groupID, findingID).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-
-	err := s.UpdateFindingGroup(context.Background(), findingID, groupID)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
-func TestFindingStore_UpdateFindingGroup_Error(t *testing.T) {
-	db, mock := newTestDB(t)
-	s := NewFindingStore(db, zerolog.Nop())
-
-	mock.ExpectExec("UPDATE findings SET group_id").
-		WillReturnError(errors.New("db error"))
-
-	err := s.UpdateFindingGroup(context.Background(), "find-1", "group-1")
-	if err == nil {
-		t.Fatal("expected error")
-	}
-}
-
 func TestFindingStore_ListAll_Success(t *testing.T) {
 	db, mock := newTestDB(t)
 	s := NewFindingStore(db, zerolog.Nop())
@@ -777,7 +729,7 @@ func TestFindingStore_ListAll_WithFilters(t *testing.T) {
 
 	since := time.Now().Add(-time.Hour)
 	rows := sqlmock.NewRows(findingColumns())
-	mock.ExpectQuery("SELECT .+ FROM findings f WHERE").
+	mock.ExpectQuery("SELECT .+ FROM findings f LEFT JOIN LATERAL .+ WHERE").
 		WillReturnRows(rows)
 
 	_, err := s.ListAll(context.Background(), "camp-1", "TIMEOUT", "CONFIRMED", &since, 25, 0)
@@ -844,9 +796,9 @@ func TestFindingStore_LoadArtifactID_Found(t *testing.T) {
 		WithArgs("find-1").
 		WillReturnRows(rows)
 
-	id := s.loadArtifactID(context.Background(), "find-1")
-	if id != "art-1" {
-		t.Errorf("artifact ID = %q, want art-1", id)
+	id, err := s.loadArtifactID(context.Background(), "find-1")
+	if err != nil || id != "art-1" {
+		t.Errorf("artifact ID = %q, error = %v, want art-1", id, err)
 	}
 }
 
@@ -858,9 +810,9 @@ func TestFindingStore_LoadArtifactID_NotFound(t *testing.T) {
 		WithArgs("missing").
 		WillReturnError(sql.ErrNoRows)
 
-	id := s.loadArtifactID(context.Background(), "missing")
-	if id != "" {
-		t.Errorf("expected empty string, got %q", id)
+	id, err := s.loadArtifactID(context.Background(), "missing")
+	if err != nil || id != "" {
+		t.Errorf("expected missing artifact without error, got %q, %v", id, err)
 	}
 }
 
@@ -936,10 +888,6 @@ func TestRecordingStore_Upsert_Success(t *testing.T) {
 	}
 
 	mock.ExpectBegin()
-	existsRows := sqlmock.NewRows([]string{"exists"}).AddRow(false)
-	mock.ExpectQuery("SELECT EXISTS").
-		WithArgs("rec-1").
-		WillReturnRows(existsRows)
 	mock.ExpectExec("INSERT INTO recordings").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("INSERT INTO exchanges").
@@ -960,10 +908,7 @@ func TestRecordingStore_Upsert_AlreadyExists(t *testing.T) {
 	s := NewRecordingStore(db, zerolog.Nop())
 
 	mock.ExpectBegin()
-	existsRows := sqlmock.NewRows([]string{"exists"}).AddRow(true)
-	mock.ExpectQuery("SELECT EXISTS").
-		WithArgs("rec-1").
-		WillReturnRows(existsRows)
+	mock.ExpectExec("INSERT INTO recordings[\\s\\S]*ON CONFLICT \\(id\\) DO NOTHING").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectRollback()
 
 	inserted, err := s.Upsert(context.Background(), model.RecordingSession{ID: "rec-1"})
@@ -987,28 +932,11 @@ func TestRecordingStore_Upsert_BeginError(t *testing.T) {
 	}
 }
 
-func TestRecordingStore_Upsert_CheckExistsError(t *testing.T) {
-	db, mock := newTestDB(t)
-	s := NewRecordingStore(db, zerolog.Nop())
-
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT EXISTS").
-		WillReturnError(errors.New("query error"))
-	mock.ExpectRollback()
-
-	_, err := s.Upsert(context.Background(), model.RecordingSession{ID: "rec-1"})
-	if err == nil {
-		t.Fatal("expected error")
-	}
-}
-
 func TestRecordingStore_Upsert_InsertRecordingError(t *testing.T) {
 	db, mock := newTestDB(t)
 	s := NewRecordingStore(db, zerolog.Nop())
 
 	mock.ExpectBegin()
-	existsRows := sqlmock.NewRows([]string{"exists"}).AddRow(false)
-	mock.ExpectQuery("SELECT EXISTS").WillReturnRows(existsRows)
 	mock.ExpectExec("INSERT INTO recordings").
 		WillReturnError(errors.New("insert error"))
 	mock.ExpectRollback()
@@ -1029,8 +957,6 @@ func TestRecordingStore_Upsert_InsertExchangeError(t *testing.T) {
 	}
 
 	mock.ExpectBegin()
-	existsRows := sqlmock.NewRows([]string{"exists"}).AddRow(false)
-	mock.ExpectQuery("SELECT EXISTS").WillReturnRows(existsRows)
 	mock.ExpectExec("INSERT INTO recordings").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("INSERT INTO exchanges").
@@ -1055,7 +981,7 @@ func TestRecordingStore_List_NoFilter(t *testing.T) {
 		WithArgs(50, 0).
 		WillReturnRows(rows)
 
-	list, err := s.List(context.Background(), 50, 0, "", "")
+	list, err := s.List(context.Background(), 50, 0, model.RecordingFilter{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1075,7 +1001,7 @@ func TestRecordingStore_List_WithHostFilter(t *testing.T) {
 		WithArgs("example.com", 50, 0).
 		WillReturnRows(rows)
 
-	list, err := s.List(context.Background(), 50, 0, "example.com", "")
+	list, err := s.List(context.Background(), 50, 0, model.RecordingFilter{Host: "example.com"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1093,7 +1019,7 @@ func TestRecordingStore_List_DefaultLimit(t *testing.T) {
 		WithArgs(50, 0).
 		WillReturnRows(rows)
 
-	_, err := s.List(context.Background(), 0, 0, "", "")
+	_, err := s.List(context.Background(), 0, 0, model.RecordingFilter{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1106,7 +1032,7 @@ func TestRecordingStore_List_Error(t *testing.T) {
 	mock.ExpectQuery("SELECT .+ FROM recordings").
 		WillReturnError(errors.New("db error"))
 
-	_, err := s.List(context.Background(), 50, 0, "", "")
+	_, err := s.List(context.Background(), 50, 0, model.RecordingFilter{})
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -1268,55 +1194,6 @@ func TestRecordingStore_Delete_Error(t *testing.T) {
 		WillReturnError(errors.New("db error"))
 
 	_, err := s.Delete(context.Background(), "rec-1")
-	if err == nil {
-		t.Fatal("expected error")
-	}
-}
-
-func TestRecordingStore_IsUsedByActiveCampaign_Active(t *testing.T) {
-	db, mock := newTestDB(t)
-	s := NewRecordingStore(db, zerolog.Nop())
-
-	rows := sqlmock.NewRows([]string{"exists"}).AddRow(true)
-	mock.ExpectQuery("SELECT EXISTS").
-		WithArgs("rec-1").
-		WillReturnRows(rows)
-
-	active, err := s.IsUsedByActiveCampaign(context.Background(), "rec-1")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !active {
-		t.Error("expected active=true")
-	}
-}
-
-func TestRecordingStore_IsUsedByActiveCampaign_NotActive(t *testing.T) {
-	db, mock := newTestDB(t)
-	s := NewRecordingStore(db, zerolog.Nop())
-
-	rows := sqlmock.NewRows([]string{"exists"}).AddRow(false)
-	mock.ExpectQuery("SELECT EXISTS").
-		WithArgs("rec-1").
-		WillReturnRows(rows)
-
-	active, err := s.IsUsedByActiveCampaign(context.Background(), "rec-1")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if active {
-		t.Error("expected active=false")
-	}
-}
-
-func TestRecordingStore_IsUsedByActiveCampaign_Error(t *testing.T) {
-	db, mock := newTestDB(t)
-	s := NewRecordingStore(db, zerolog.Nop())
-
-	mock.ExpectQuery("SELECT EXISTS").
-		WillReturnError(errors.New("db error"))
-
-	_, err := s.IsUsedByActiveCampaign(context.Background(), "rec-1")
 	if err == nil {
 		t.Fatal("expected error")
 	}

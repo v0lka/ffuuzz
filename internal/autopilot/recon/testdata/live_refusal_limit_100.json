@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "role": "recon",
+  "tool": "inspect_inputs",
+  "schema": {
+    "additionalProperties": false,
+    "properties": {
+      "limit": {"maximum": 16, "minimum": 1, "type": "integer"},
+      "offset": {"maximum": 512, "minimum": 0, "type": "integer"},
+      "snapshot_id": {"format": "uuid", "type": "string"}
+    },
+    "required": ["snapshot_id", "offset", "limit"],
+    "type": "object"
+  },
+  "arguments": {
+    "limit": 100,
+    "offset": 0,
+    "snapshot_id": "170ff4f5-bbf3-525d-b79b-e2bef5581a44"
+  },
+  "expected_snapshot_ids": ["170ff4f5-bbf3-525d-b79b-e2bef5581a44"],
+  "observations": {
+    "view_present": false,
+    "snapshot_matches_accepted_plan": true
+  }
+}

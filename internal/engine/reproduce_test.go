@@ -100,7 +100,7 @@ func TestNewReproduceWorker(t *testing.T) {
 
 func TestReproduceWorker_Run_ContextCancel(t *testing.T) {
 	w := NewReproduceWorker(
-		&mockReproduceFindingStore{},
+		&mockFindingStore{},
 		&mockReproduceArtifactStore{},
 		"/tmp",
 		zerolog.Nop(),
@@ -152,7 +152,7 @@ func TestReproduceWorker_FailJob(t *testing.T) {
 		},
 	}
 	w := NewReproduceWorker(fs, &mockReproduceArtifactStore{}, "/tmp", zerolog.Nop())
-	w.failJob(context.Background(), "finding-1")
+	w.processJob(context.Background(), model.ReproductionAttempt{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", FindingID: "finding-1", Runs: 1})
 	if statusSet != "FAILED" {
 		t.Errorf("status = %q, want FAILED", statusSet)
 	}
@@ -170,7 +170,7 @@ func TestReproduceWorker_ProcessJob_FindingNotFound(t *testing.T) {
 		},
 	}
 	w := NewReproduceWorker(fs, &mockReproduceArtifactStore{}, "/tmp", zerolog.Nop())
-	w.processJob(context.Background(), "finding-1", 3)
+	w.processJob(context.Background(), model.ReproductionAttempt{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", FindingID: "finding-1", Runs: 3})
 	if statusSet != "FAILED" {
 		t.Errorf("status = %q, want FAILED", statusSet)
 	}
@@ -193,7 +193,7 @@ func TestReproduceWorker_ProcessJob_ArtifactNotFound(t *testing.T) {
 		},
 	}
 	w := NewReproduceWorker(fs, as, "/tmp", zerolog.Nop())
-	w.processJob(context.Background(), "finding-1", 3)
+	w.processJob(context.Background(), model.ReproductionAttempt{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", FindingID: "finding-1", Runs: 3})
 	if statusSet != "FAILED" {
 		t.Errorf("status = %q, want FAILED", statusSet)
 	}
@@ -216,7 +216,7 @@ func TestReproduceWorker_ProcessJob_ArtifactFileNotFound(t *testing.T) {
 		},
 	}
 	w := NewReproduceWorker(fs, as, "/tmp/nonexistent_dir", zerolog.Nop())
-	w.processJob(context.Background(), "finding-1", 3)
+	w.processJob(context.Background(), model.ReproductionAttempt{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", FindingID: "finding-1", Runs: 3})
 	if statusSet != "FAILED" {
 		t.Errorf("status = %q, want FAILED", statusSet)
 	}
@@ -247,7 +247,7 @@ func TestReproduceWorker_ProcessJob_InvalidArtifactJSON(t *testing.T) {
 		},
 	}
 	w := NewReproduceWorker(fs, as, tmpDir, zerolog.Nop())
-	w.processJob(context.Background(), "finding-1", 3)
+	w.processJob(context.Background(), model.ReproductionAttempt{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", FindingID: "finding-1", Runs: 3})
 	if statusSet != "FAILED" {
 		t.Errorf("status = %q, want FAILED", statusSet)
 	}
@@ -257,9 +257,13 @@ func TestReproduceWorker_ProcessJob_DefaultRuns(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	payload := model.ArtifactPayload{
-		Target:  model.TargetURL{BaseURL: "http://127.0.0.1:1"}, // unreachable
-		Session: model.RecordingSession{Entries: []model.Exchange{{}}},
+		Target:                    model.TargetURL{BaseURL: "http://127.0.0.1:1"}, // unreachable
+		Session:                   model.RecordingSession{Entries: []model.Exchange{{RequestID: "target", Request: model.RequestData{Method: "GET", Path: "/", Query: "trigger"}}}},
+		ServerErrorControlSession: &model.RecordingSession{Entries: []model.Exchange{{RequestID: "target", Request: model.RequestData{Method: "GET", Path: "/", Query: "normal"}}}},
+		FailureCriterion:          model.FailureCriterion{Type: model.FindingServerError, HTTPStatus: 500, TimeoutMs: 100},
 	}
+	idx := 0
+	payload.MatchedExchangeIndex = &idx
 	data, _ := json.Marshal(payload)
 	artDir := filepath.Join(tmpDir, "campaign-1")
 	_ = os.MkdirAll(artDir, 0755)
@@ -286,11 +290,11 @@ func TestReproduceWorker_ProcessJob_DefaultRuns(t *testing.T) {
 
 	w := NewReproduceWorker(fs, as, tmpDir, zerolog.Nop())
 	// runs=0 should default to 3
-	w.processJob(context.Background(), "finding-1", 0)
+	w.processJob(context.Background(), model.ReproductionAttempt{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", FindingID: "finding-1", Runs: 0})
 
-	// Since target is unreachable, replay will fail, result should be NOT_REPRODUCED
-	if finalStatus != "NOT_REPRODUCED" {
-		t.Errorf("status = %q, want NOT_REPRODUCED", finalStatus)
+	// An unreachable target supplies no comparable controls. A negative is not established.
+	if finalStatus != "INCONCLUSIVE" {
+		t.Errorf("status = %q, want INCONCLUSIVE", finalStatus)
 	}
 }
 
@@ -328,7 +332,7 @@ func TestReproduceWorker_ProcessJob_ContextCancelled(t *testing.T) {
 	cancel() // cancel immediately
 
 	w := NewReproduceWorker(fs, as, tmpDir, zerolog.Nop())
-	w.processJob(ctx, "finding-1", 3)
+	w.processJob(ctx, model.ReproductionAttempt{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", FindingID: "finding-1", Runs: 3})
 	if finalStatus != "FAILED" {
 		t.Errorf("status = %q, want FAILED (cancelled context)", finalStatus)
 	}
@@ -337,7 +341,7 @@ func TestReproduceWorker_ProcessJob_ContextCancelled(t *testing.T) {
 func TestStartReproduceWorker(t *testing.T) {
 	e := NewEngine(
 		&mockCampaignStore{},
-		&mockReproduceFindingStore{},
+		&mockFindingStore{},
 		&mockReproduceArtifactStore{},
 		nil,
 		"/tmp",
@@ -363,7 +367,7 @@ func TestStartReproduceWorker(t *testing.T) {
 func TestStopAll_WithReproduceWorker(t *testing.T) {
 	e := NewEngine(
 		&mockCampaignStore{},
-		&mockReproduceFindingStore{},
+		&mockFindingStore{},
 		&mockReproduceArtifactStore{},
 		nil,
 		"/tmp",
@@ -374,13 +378,15 @@ func TestStopAll_WithReproduceWorker(t *testing.T) {
 	e.StartReproduceWorker(ctx)
 
 	// StopAll should stop the reproduce worker
-	e.StopAll(ctx)
+	if err := e.StopAll(ctx); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestStopAll_NoReproduceWorker(t *testing.T) {
 	e := NewEngine(
 		&mockCampaignStore{},
-		&mockReproduceFindingStore{},
+		&mockFindingStore{},
 		&mockReproduceArtifactStore{},
 		nil,
 		"/tmp",
@@ -388,5 +394,28 @@ func TestStopAll_NoReproduceWorker(t *testing.T) {
 	)
 
 	// Should not panic when reproduceCancel is nil
-	e.StopAll(context.Background())
+	if err := e.StopAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (m *mockReproduceFindingStore) CreateWithArtifact(ctx context.Context, f model.Finding, a model.Artifact) error {
+	return m.Create(ctx, f)
+}
+func (m *mockReproduceArtifactStore) SetPublication(ctx context.Context, a model.Artifact) error {
+	if a.State == "READY" {
+		return m.Create(ctx, a)
+	}
+	return nil
+}
+
+func (m *mockReproduceFindingStore) ClaimReproduction(ctx context.Context) (*model.ReproductionAttempt, error) {
+	id, runs, found, err := m.ClaimNextReproduceJob(ctx)
+	if err != nil || !found {
+		return nil, err
+	}
+	return &model.ReproductionAttempt{ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", FindingID: id, Runs: runs, Status: model.ReproduceRunning}, nil
+}
+func (m *mockReproduceFindingStore) CompleteReproduction(ctx context.Context, a model.ReproductionAttempt) error {
+	return m.SetReproduceStatus(ctx, a.FindingID, string(a.Status))
 }

@@ -1,7 +1,9 @@
 package api
 
 import (
+	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"path"
 	"strings"
@@ -9,8 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// spaHandler serves the embedded SPA assets. For any path that doesn't match
-// a real file, it falls back to index.html so client-side routing works.
+// spaHandler serves assets strictly and falls back to the index for client routes.
 func (s *Server) spaHandler(c *gin.Context) {
 	if s.webFS == nil {
 		c.String(http.StatusNotFound, "frontend not built; run: cd web && npm run build")
@@ -23,20 +24,37 @@ func (s *Server) spaHandler(c *gin.Context) {
 		reqPath = "/index.html"
 	}
 	reqPath = strings.TrimPrefix(reqPath, "/")
+	asset := reqPath == "assets" || strings.HasPrefix(reqPath, "assets/")
 
 	// Try to open the requested file.
 	f, err := s.webFS.Open(reqPath)
 	if err != nil {
-		// File not found → serve index.html for SPA routing.
-		s.serveIndex(c)
+		switch {
+		case !errors.Is(err, fs.ErrNotExist):
+			s.logger.Error().Err(err).Msg("open frontend file failed")
+			c.Status(http.StatusInternalServerError)
+		case asset:
+			c.Status(http.StatusNotFound)
+		default:
+			s.serveIndex(c)
+		}
 		return
 	}
 	defer func() { _ = f.Close() }()
 
-	// Check if it's a directory (e.g. /assets/) – serve index.html instead.
+	// Asset directories are not routes; other directories retain SPA fallback.
 	stat, err := f.Stat()
-	if err != nil || stat.IsDir() {
-		s.serveIndex(c)
+	if err != nil {
+		s.logger.Error().Err(err).Msg("stat frontend file failed")
+		c.Status(http.StatusInternalServerError)
+		return
+	}
+	if stat.IsDir() {
+		if asset {
+			c.Status(http.StatusNotFound)
+		} else {
+			s.serveIndex(c)
+		}
 		return
 	}
 
@@ -67,20 +85,31 @@ func (s *Server) serveIndex(c *gin.Context) {
 
 	f, err := s.webFS.Open("index.html")
 	if err != nil {
-		c.String(http.StatusNotFound, "index.html not found in embedded assets")
+		if errors.Is(err, fs.ErrNotExist) {
+			c.Status(http.StatusNotFound)
+		} else {
+			s.logger.Error().Err(err).Msg("open frontend index failed")
+			c.Status(http.StatusInternalServerError)
+		}
 		return
 	}
 	defer func() { _ = f.Close() }()
 
 	stat, err := f.Stat()
 	if err != nil {
-		s.logger.Warn().Err(err).Msg("stat index.html failed")
+		s.logger.Error().Err(err).Msg("stat frontend index failed")
+		c.Status(http.StatusInternalServerError)
+		return
+	}
+	if stat.IsDir() {
+		c.Status(http.StatusNotFound)
+		return
 	}
 	c.Header("Content-Type", "text/html; charset=utf-8")
 	c.Header("Cache-Control", "no-cache")
 	c.Status(http.StatusOK)
 
-	if rs, ok := f.(io.ReadSeeker); ok && stat != nil {
+	if rs, ok := f.(io.ReadSeeker); ok {
 		http.ServeContent(c.Writer, c.Request, "index.html", stat.ModTime(), rs)
 	} else {
 		_, _ = io.Copy(c.Writer, f)

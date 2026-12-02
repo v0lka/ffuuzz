@@ -42,6 +42,7 @@ func TestCampaignRow_ToModel_Basic(t *testing.T) {
 	now := time.Now().UTC()
 	cfg := `{"target":{"base_url":"http://example.com"}}`
 	row := campaignRow{
+		RecordingIDs:  []string{"rec-1", "rec-2"},
 		ID:            "camp-1",
 		Name:          "test campaign",
 		Status:        "RUNNING",
@@ -52,7 +53,10 @@ func TestCampaignRow_ToModel_Basic(t *testing.T) {
 		FindingsTotal: 3,
 	}
 
-	m := row.toModel([]string{"rec-1", "rec-2"}, zerolog.Nop())
+	m, err := row.toModel(zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if m.ID != "camp-1" {
 		t.Errorf("ID = %q, want camp-1", m.ID)
 	}
@@ -100,7 +104,10 @@ func TestCampaignRow_ToModel_WithDates(t *testing.T) {
 		Config:     []byte(`{}`),
 	}
 
-	m := row.toModel(nil, zerolog.Nop())
+	m, err := row.toModel(zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if m.StartedAt == nil {
 		t.Fatal("StartedAt should be set")
 	}
@@ -123,10 +130,9 @@ func TestCampaignRow_ToModel_InvalidConfig(t *testing.T) {
 		Config: []byte(`{not valid json`),
 	}
 
-	// Should not panic; logs a warning and continues
-	m := row.toModel(nil, zerolog.Nop())
-	if m.ID != "camp-bad" {
-		t.Errorf("ID = %q, want camp-bad", m.ID)
+	// Invalid persisted settings must never become an executable partial model.
+	if _, err := row.toModel(zerolog.Nop()); err == nil {
+		t.Fatal("invalid saved configuration was accepted")
 	}
 }
 
@@ -242,15 +248,15 @@ func TestExchangeRow_ToModel_MaxBodyTruncation(t *testing.T) {
 	}
 
 	m := row.toModel(5, zerolog.Nop())
-	// maxBodyBytes=5, aligned to 4-byte boundary: (5/4)*4 = 4
-	if len(m.Request.BodyB64) != 4 {
-		t.Errorf("req body len = %d, want 4", len(m.Request.BodyB64))
+	// Five decoded bytes need eight Base64 characters, including padding.
+	if len(m.Request.BodyB64) != 8 {
+		t.Errorf("req body len = %d, want 8", len(m.Request.BodyB64))
 	}
 	if !m.Request.BodyTruncated {
 		t.Error("expected request body to be marked truncated")
 	}
-	if len(m.Response.BodyB64) != 4 {
-		t.Errorf("resp body len = %d, want 4", len(m.Response.BodyB64))
+	if len(m.Response.BodyB64) != 8 {
+		t.Errorf("resp body len = %d, want 8", len(m.Response.BodyB64))
 	}
 	if !m.Response.BodyTruncated {
 		t.Error("expected response body to be marked truncated")
@@ -463,11 +469,13 @@ func TestNewFindingsQuery_Empty(t *testing.T) {
 	if !strings.Contains(query, "FROM findings f") {
 		t.Errorf("query should contain FROM findings f, got: %s", query)
 	}
-	if strings.Contains(query, "WHERE") {
-		t.Errorf("query should not contain WHERE with no conditions, got: %s", query)
+	// The latest-review projection has its own correlated WHERE. Without outer
+	// filters, the join must proceed directly to the stable order and page bounds.
+	if !strings.Contains(query, ") latest_review ON true ORDER BY f.created_at DESC, f.id DESC LIMIT $1 OFFSET $2") {
+		t.Errorf("unfiltered outer query should proceed directly to ordering and pagination, got: %s", query)
 	}
-	if len(args) != 2 { // limit and offset
-		t.Errorf("args len = %d, want 2", len(args))
+	if len(args) != 2 || args[0] != 50 || args[1] != 0 {
+		t.Errorf("args = %v, want only limit 50 and offset 0", args)
 	}
 }
 
@@ -539,7 +547,7 @@ func TestFindingsQuery_EmptyFilters(t *testing.T) {
 	q.withStatus("")
 	q.withSince(nil)
 	query, args := q.build(50, 0)
-	if strings.Contains(query, "WHERE") {
+	if strings.Contains(query, "latest_review ON true WHERE") {
 		t.Errorf("empty filters should not add WHERE, got: %s", query)
 	}
 	if len(args) != 2 {
@@ -556,8 +564,8 @@ func TestFindingsQuery_AllFilters(t *testing.T) {
 	q.withSince(&since)
 	query, args := q.build(100, 50)
 
-	if !strings.Contains(query, "WHERE") {
-		t.Errorf("expected WHERE clause, got: %s", query)
+	if !strings.Contains(query, "latest_review ON true WHERE f.campaign_id = $1") {
+		t.Errorf("expected outer WHERE clause after latest-review join, got: %s", query)
 	}
 	if !strings.Contains(query, "f.campaign_id = $1") {
 		t.Errorf("missing campaign filter, got: %s", query)
