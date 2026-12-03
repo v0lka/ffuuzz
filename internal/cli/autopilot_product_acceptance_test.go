@@ -251,6 +251,19 @@ func autopilotProductCommand(t *testing.T, p *productProcess, path string, body 
 	return result
 }
 
+// Stop's durable latch is authoritative while journal repair stays opportunistic,
+// so journaled=false is a legal accepted outcome (specs/domains/autopilot.md).
+// The stop receipt is not identity: the durable result is observed separately
+// as the terminal task state, never through this acknowledgement.
+func autopilotProductStop(t *testing.T, p *productProcess, base string) {
+	t.Helper()
+	response, err := p.request(context.Background(), http.MethodPost, base+"/stop", nil, uuid.NewString())
+	var result contract.AutopilotCommandResult
+	if err != nil || response.status != http.StatusAccepted || json.Unmarshal(response.body, &result) != nil || !result.Accepted || response.header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("autopilot stop command %s: status=%d error=%v body=%s", base+"/stop", response.status, err, response.body)
+	}
+}
+
 func autopilotProductSnapshot(t *testing.T, p *productProcess, base string) contract.AutopilotSnapshot {
 	t.Helper()
 	var snapshot contract.AutopilotSnapshot

@@ -157,7 +157,9 @@ func autopilotProductContinuationScenario(t *testing.T, dsn, binary string, stop
 	path := base + "/steps/" + previous.StepID + "/continue"
 	request := contract.AutopilotContinueRequest{ExpectedRevision: snapshot.Task.Revision, DelegationID: previous.ID, AnswerIDs: option.AnswerIDs}
 	if stop {
-		_ = autopilotProductCommand(t, p, base+"/stop", nil, uuid.NewString(), 202)
+		// Stop authority is the latch plus the observed terminal state below;
+		// an opportunistically unjournaled stop must not fail this acceptance.
+		autopilotProductStop(t, p, base)
 		productEventually(t, func() bool { snapshot = autopilotProductSnapshot(t, p, base); return snapshot.Task.State.Terminal() })
 		p.mustRequest(t, "POST", path, request, 400, nil) // No request key is never authority.
 		response, err := p.request(context.Background(), "POST", path, request, uuid.NewString())
