@@ -542,7 +542,7 @@ User → TaskService / runtime controls → Planner (sp4rk Conductor)
 ```
 
 FFUUZZ implements `RoleFactory` and its Planner-facing `delegate_role` tool.
-sp4rk v0.15.0 supplies Conductor, Executor, ContextWindow, profile loading,
+sp4rk v0.18.0 supplies Conductor, Executor, ContextWindow, profile loading,
 `RunSubAgent` and events. It is a library, not an additional role. One common
 factory creates all four child roles; this design adds no second general agent
 framework and no deterministic plan scheduler that replaces Planner's choices.

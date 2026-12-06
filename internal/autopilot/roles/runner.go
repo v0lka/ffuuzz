@@ -135,8 +135,10 @@ func Run(ctx context.Context, req RunRequest) (validated *contract.RoleResult, r
 		executor.SetFinishGuard(caller.candidateGuard(req.ValidateCandidate))
 	}
 	workCtx := executionContext{ctx}
+	// v0.18 reports a display-only host model identity in the SubAgentLaunch
+	// event; the NoopEvents sink discards it and it never pins the model.
 	channel := agent.RunSubAgent(workCtx, input.StepID, executor, window, descriptors,
-		"FFUUZZ "+req.Profile.RoleID, &agent.NoopEvents{}, nil)
+		"FFUUZZ "+req.Profile.RoleID, req.ModelIdentity, &agent.NoopEvents{}, nil)
 	// Never abandon the collector on observer cancellation: the same context
 	// cancels native calls/tools, and the host owns draining accepted work.
 	result, received := <-channel

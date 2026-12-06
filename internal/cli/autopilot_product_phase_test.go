@@ -17,7 +17,7 @@ type autopilotProductPlannerPhase struct {
 	ExecutionAllowed bool
 }
 
-// sp4rk v0.15.0 may append these executor-owned user nudges after a host
+// sp4rk v0.18.0 may append these executor-owned user nudges after a host
 // boundary. Recognize the complete known text, not arbitrary [System] messages
 // or JSON, so a malformed newer boundary never revives an older approval.
 func autopilotProductIsSDKWrapUpNudge(content string) bool {
