@@ -170,6 +170,30 @@ func TestBoundaryFailureAndAckFailureNeverDispatchResponseTool(t *testing.T) {
 	}
 }
 
+// A host boundary message must arrive with its acknowledgement hook: without
+// one, the interaction cannot deliver effects under an unacknowledged
+// instruction, so it fails before any inference.
+func TestBoundaryMessageWithoutAcknowledgementFailsBeforeInference(t *testing.T) {
+	req := requestFixture()
+	calls, effects := 0, 0
+	req.Boundary = func(context.Context) (string, func() error, error) {
+		return "User instruction without acknowledgement", nil, nil
+	}
+	req.Tools = []tools.Tool{readTool("delegate_role", func(context.Context, json.RawMessage) (tools.ToolResult, error) {
+		effects++
+		t.Error("an unacknowledged boundary message dispatched tool effects")
+		return tools.ToolResult{}, nil
+	})}
+	req.Caller = callerFunc(func(context.Context, spark.ChatRequest) (*spark.ChatResponse, error) {
+		calls++
+		return finishResponse("unreachable"), nil
+	})
+	answer, err := Run(context.Background(), req)
+	if answer != "" || !errors.Is(err, contract.ErrInvalid) || calls != 0 || effects != 0 {
+		t.Fatalf("Run() = %q, err = %v; want contract.ErrInvalid before inference (calls=%d effects=%d)", answer, err, calls, effects)
+	}
+}
+
 func TestAskUserEndsInteractionAtNextBoundaryWithoutAnotherInference(t *testing.T) {
 	req := requestFixture()
 	waiting, calls := false, 0
@@ -366,6 +390,126 @@ func TestPermissionAndPortPanicsAreSafe(t *testing.T) {
 			}
 			if kind == "authorization" && !errors.Is(err, contract.ErrPermission) {
 				t.Fatal("permission identity lost")
+			}
+		})
+	}
+}
+
+// The executor's terminal guards protect boundaries the SDK cannot reach on
+// its own (undeclared names are rejected against the descriptor list before
+// dispatch, and the interaction context is cancelled by the host, not the
+// SDK), so each guard is exercised directly against a prepared registry.
+func TestToolExecutorExecuteTerminalFailureBranches(t *testing.T) {
+	const bounded = `{"page":0}`
+	cause := errors.New("host tool transport failed")
+	for _, tt := range []struct {
+		name    string
+		call    string
+		input   string
+		prepare func(req *RunRequest, tool *fixtureTool, cancel context.CancelFunc)
+		wantErr error
+	}{
+		{
+			name:  "context cancelled before dispatch",
+			call:  "inspect_inputs",
+			input: bounded,
+			prepare: func(_ *RunRequest, _ *fixtureTool, cancel context.CancelFunc) {
+				cancel()
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name:    "undeclared tool name",
+			call:    "undeclared_remote_tool",
+			input:   bounded,
+			prepare: func(_ *RunRequest, _ *fixtureTool, _ context.CancelFunc) {},
+			wantErr: contract.ErrPermission,
+		},
+		{
+			name:    "finish is never host-dispatchable",
+			call:    "finish",
+			input:   `{"answer":"never dispatched"}`,
+			prepare: func(_ *RunRequest, _ *fixtureTool, _ context.CancelFunc) {},
+			wantErr: contract.ErrPermission,
+		},
+		{
+			name:    "input violates the compiled schema",
+			call:    "inspect_inputs",
+			input:   `{"page":-1}`,
+			prepare: func(_ *RunRequest, _ *fixtureTool, _ context.CancelFunc) {},
+			wantErr: contract.ErrInvalid,
+		},
+		{
+			name:  "context cancelled after authorization",
+			call:  "inspect_inputs",
+			input: bounded,
+			prepare: func(req *RunRequest, _ *fixtureTool, cancel context.CancelFunc) {
+				req.Authorize = func(context.Context, string) error { cancel(); return nil }
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name:  "tool execution failure",
+			call:  "inspect_inputs",
+			input: bounded,
+			prepare: func(_ *RunRequest, tool *fixtureTool, _ context.CancelFunc) {
+				tool.run = func(context.Context, json.RawMessage) (tools.ToolResult, error) {
+					return tools.ToolResult{}, cause
+				}
+			},
+			wantErr: cause,
+		},
+		{
+			name:  "unbounded tool result content",
+			call:  "inspect_inputs",
+			input: bounded,
+			prepare: func(_ *RunRequest, tool *fixtureTool, _ context.CancelFunc) {
+				tool.run = func(context.Context, json.RawMessage) (tools.ToolResult, error) {
+					return tools.ToolResult{Content: strings.Repeat("x", 32<<10+1)}, nil
+				}
+			},
+			wantErr: contract.ErrLimit,
+		},
+		{
+			name:  "context cancelled after tool result",
+			call:  "inspect_inputs",
+			input: bounded,
+			prepare: func(_ *RunRequest, tool *fixtureTool, cancel context.CancelFunc) {
+				tool.run = func(context.Context, json.RawMessage) (tools.ToolResult, error) {
+					cancel()
+					return tools.ToolResult{Content: "bounded result"}, nil
+				}
+			},
+			wantErr: context.Canceled,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := requestFixture()
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			tool := readTool("inspect_inputs", func(context.Context, json.RawMessage) (tools.ToolResult, error) {
+				return tools.ToolResult{Content: "bounded result"}, nil
+			})
+			req.Tools = []tools.Tool{tool}
+			tt.prepare(&req, tool, cancel)
+			executor, _, err := prepareTools(req)
+			if err != nil {
+				t.Fatalf("prepareTools() error = %v", err)
+			}
+			state := &decisionState{}
+			executor.state = state
+			result, execErr := executor.Execute(ctx, tt.call, json.RawMessage(tt.input))
+			if !errors.Is(execErr, tt.wantErr) {
+				t.Errorf("Execute(%q, %s) error = %v, want %v", tt.call, tt.input, execErr, tt.wantErr)
+			}
+			if result != (tools.ToolResult{}) {
+				t.Errorf("Execute(%q, %s) result = %+v, want the zero tool result", tt.call, tt.input, result)
+			}
+			if !errors.Is(state.failure(), tt.wantErr) {
+				t.Errorf("state.failure() = %v, want the recorded %v", state.failure(), tt.wantErr)
+			}
+			if remaining := executor.inFlight.Load(); remaining != 0 {
+				t.Errorf("inFlight = %d after Execute returned, want 0", remaining)
 			}
 		})
 	}

@@ -64,6 +64,36 @@ func stepReadTool(content string) *fixtureTool {
 	}}
 }
 
+// The read_progress correction envelope belongs to the host alone. When a
+// correction is pending and the boundary packet already carries that key, the
+// projection is unusable: the interaction fails instead of double-correcting.
+func TestNativeBoundaryEnvelopeConflictFailsBeforeNextInference(t *testing.T) {
+	req := requestFixture()
+	req.Mode = ModeExecution
+	calls, boundaries, acknowledgements := 0, 0, 0
+	original := readProgressResult(t, readProgressStep, "completed", false, "Retained evidence")
+	req.Tools = []tools.Tool{stepReadTool(original)}
+	req.Boundary = func(context.Context) (string, func() error, error) {
+		boundaries++
+		packet := readProgressPacket()
+		if boundaries >= 3 {
+			packet["read_progress"] = map[string]string{"code": "NO_READ_PROGRESS"}
+		}
+		return readProgressJSON(t, packet), func() error { acknowledgements++; return nil }, nil
+	}
+	req.Caller = callerFunc(func(context.Context, spark.ChatRequest) (*spark.ChatResponse, error) {
+		calls++
+		return response("get_step_result", `{"step_id":"`+readProgressStep+`"}`), nil
+	})
+	result, err := RunInteraction(context.Background(), req)
+	if !errors.Is(err, contract.ErrInvalid) || result != (RunResult{}) {
+		t.Fatalf("RunInteraction() = %+v, %v; want contract.ErrInvalid", result, err)
+	}
+	if calls != 2 || boundaries != 3 || acknowledgements != 2 {
+		t.Fatalf("calls = %d, boundaries = %d, acknowledgements = %d; want 2, 3 and 2 (no third inference, no third ack)", calls, boundaries, acknowledgements)
+	}
+}
+
 func TestNativeUnchangedTerminalReadCorrectsOnceWithoutRewritingEvidence(t *testing.T) {
 	for _, finishAfterCorrection := range []bool{false, true} {
 		t.Run(fmt.Sprintf("native_finish_%t", finishAfterCorrection), func(t *testing.T) {
