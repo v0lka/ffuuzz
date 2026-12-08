@@ -162,7 +162,14 @@ describe("durable HTTP campaign attempts", () => {
         view.unmount(); client.clear();
     });
     it("retains an attempt in memory and reports unavailable session storage", async () => {
-        const unavailable = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("Storage disabled"); });
+        // Hermetic unavailability: replace the storage binding itself instead of
+        // patching Storage.prototype. No runner's storage implementation or state
+        // leaked by earlier tests can then make the attempt look persistent.
+        vi.stubGlobal("sessionStorage", {
+            getItem: () => null,
+            setItem: () => { throw new Error("Storage disabled"); },
+            removeItem: () => {},
+        });
         fetcher.mockRejectedValue(new TypeError("Disconnected"));
         const view = setup();
         try {
@@ -171,7 +178,7 @@ describe("durable HTTP campaign attempts", () => {
             const key = posts()[0]![1].headers["idempotency-key"];
             await act(async () => { await expect(view.result.current.start.mutateAsync("c1")).rejects.toThrow(); });
             expect(posts()[1]![1].headers["idempotency-key"]).toBe(key);
-        } finally { unavailable.mockRestore(); view.unmount(); view.client.clear(); }
+        } finally { view.unmount(); view.client.clear(); }
     });
     it("keeps the same attempt when an accepted HTTP response body is unreadable", async () => {
         fetcher.mockImplementation(async () => new Response("truncated {", { status: 202, headers: { Location: "/api/v1/operations/operation-1" } }));

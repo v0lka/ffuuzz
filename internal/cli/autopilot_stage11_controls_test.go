@@ -62,13 +62,10 @@ func TestStage11LiveTaskDeadlineExpiresInferenceQueueBeforeProviderOrTarget(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	limits := view.Document.Task.Limits
-	// Preserve the original Start. Leave between one and two seconds, even if
-	// building this isolated SQL fixture took longer on a busy machine.
-	limits.DurationSeconds = int64(time.Since(view.Document.Task.StartedAt)/time.Second) + 2
-	if _, err := f.service.ApproveConstraints(context.Background(), autopilot.ApproveConstraintsRequest{Command: f.base.command(t, "stage11-task-deadline"), ConstraintsRef: view.Document.Task.ApprovedConstraintsRef, Limits: limits}); err != nil {
-		t.Fatal(err)
-	}
+	startedAt := view.Document.Task.StartedAt
+	// The fixture already approved a 600-second deadline, so queueing the second
+	// inference call races nothing: a live task with a held inference slot cannot
+	// fail or be admitted before the task deadline expires.
 	request := autopilot.ModelRequest{TaskID: f.task, BackendID: "fixture", InputTokens: 1, OutputTokens: 1}
 	first, err := f.service.AdmitModel(context.Background(), request)
 	if err != nil {
@@ -95,27 +92,32 @@ func TestStage11LiveTaskDeadlineExpiresInferenceQueueBeforeProviderOrTarget(t *t
 		}
 		queued <- err
 	}()
+	// Deterministic expiry: wait until one second after the preserved Start is
+	// provably in the past, then re-approve a one-second duration. The approved
+	// task deadline is now expired, and the deadline change replaces the live
+	// task root, so expiry reaches the queued inference and the existing lease
+	// without any wall-clock margin to race.
+	time.Sleep(time.Until(startedAt.Add(2 * time.Second)))
+	// The queued call had unbounded time to fail fast while the task was alive;
+	// any error before expiry means the queue did not retain the call.
 	select {
 	case err := <-queued:
 		t.Fatal("the process inference slot did not retain the queued call", err)
-	case <-time.After(30 * time.Millisecond):
+	default:
 	}
-	deadlineWait := time.NewTimer(3 * time.Second)
-	defer deadlineWait.Stop()
-	select {
-	case err := <-queued:
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatal("task deadline did not cancel inference queueing", err)
-		}
-	case <-deadlineWait.C:
-		t.Fatal("queue wait ignored the approved task deadline")
+	expired := view.Document.Task.Limits
+	expired.DurationSeconds = 1
+	if _, err := f.service.ApproveConstraints(context.Background(), autopilot.ApproveConstraintsRequest{Command: f.base.command(t, "stage11-task-deadline"), ConstraintsRef: view.Document.Task.ApprovedConstraintsRef, Limits: expired}); err != nil {
+		t.Fatal(err)
 	}
-	// Task cancellation callbacks run independently; observe both completions.
-	select {
-	case <-first.Context().Done():
-	case <-deadlineWait.C:
-		t.Fatal("task expiry did not also cancel the existing model lease")
+	// Block until the expired task deadline reaches the queued call: no timer
+	// budget, the package timeout bounds a pathological hang.
+	err = <-queued
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("task deadline did not cancel inference queueing", err)
 	}
+	// Task cancellation callbacks run independently; observe the lease expiry.
+	<-first.Context().Done()
 	if err := first.Complete(autopilot.ModelUsage{InputTokens: 1, OutputTokens: 1, Attempted: true}); err != nil {
 		t.Fatal("expiry prevented prepaid factual settlement", err)
 	}

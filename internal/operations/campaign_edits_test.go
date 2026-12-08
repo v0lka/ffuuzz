@@ -107,6 +107,11 @@ func TestCampaignEditControlHasExecutionDeadline(t *testing.T) {
 		if err := <-result; !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal("lock wait exceeded edit budget", err)
 		}
+		// Both edit contexts got their deadline at the same bubble instant, so
+		// the queued edit's expiry and this context's cancellation callback are
+		// two independently scheduled wakeups at that instant. Block on the
+		// cancellation event itself instead of racing the callback ordering.
+		<-ctx.Done()
 		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			t.Fatal("active edit did not expire", ctx.Err())
 		}

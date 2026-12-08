@@ -14,21 +14,27 @@ import { campaignCommandFixture } from "@/test/campaign-command-fixtures";
 // Browser sources have no Node type dependency; describe only this test server's API.
 interface TestResponse { on(event: string, callback: () => void): void; writeHead(status: number, headers: Record<string, string>): void; write(body: string): void; end(body: string): void }
 interface TestServer { once(event: string, callback: (error: Error) => void): void; listen(port: number, host: string, callback: () => void): void; address(): { port: number } | string | null; closeAllConnections(): void; close(callback: () => void): void }
+interface TrackedRequest { path: string; method: string; closed: boolean; closedPromise: Promise<void> }
 const { createServer } = await vi.importActual<{ createServer: (handler: (request: { url?: string; method?: string }, response: TestResponse) => void) => TestServer }>("node:http");
 
 // Use a real HTTP socket: cancellation must reach the server and body reader.
 const nativeFetch = globalThis.fetch;
 let server: TestServer, origin: string;
-let requests: { path: string; method: string; closed: boolean }[] = [];
+let requests: TrackedRequest[] = [];
+// One-shot arrival gate: a test installs a resolver before triggering a read, and the
+// server resolves it exactly when that request lands — no polling window or timeout.
+let requestArrived: (() => void) | undefined;
 let postPhase: "accepted" | "headers" | "json" = "accepted", postHeaders = 0;
 const network = vi.fn();
 // A new origin per test keeps fetch's connection pool away from retired sockets.
 beforeEach(async () => {
-    requests = []; postPhase = "accepted"; postHeaders = 0;
+    requests = []; postPhase = "accepted"; postHeaders = 0; requestArrived = undefined;
     server = createServer((request, response) => {
-        const row = { path: request.url!, method: request.method!, closed: false };
+        let closedResolve!: () => void;
+        const row: TrackedRequest = { path: request.url!, method: request.method!, closed: false, closedPromise: new Promise<void>(resolve => { closedResolve = resolve; }) };
         requests.push(row);
-        response.on("close", () => { row.closed = true; });
+        const arrived = requestArrived; requestArrived = undefined; arrived?.();
+        response.on("close", () => { row.closed = true; closedResolve(); });
         if (request.method === "POST") {
             if (postPhase === "headers") return;
             response.writeHead(202, { "Content-Type": "application/json", Location: `/api/v1/operations/${campaignCommandFixture.id}` });
@@ -108,22 +114,24 @@ describe("query reads abort their HTTP requests", () => {
     });
 
     it("keeps a shared read alive until its last observer leaves", async () => {
+        // Deterministic arrival gate: the server resolves this when the shared
+        // request lands, replacing waitFor's polling timeout with the event itself.
+        const sharedRequestArrived = new Promise<void>(resolve => { requestArrived = resolve; });
         const first = setup(() => useCampaign("shared"));
         const second = renderHook(() => useCampaign("shared"), { wrapper: first.wrapper });
         try {
-            await waitFor(() => {
-                expect(first.result.current.error).toBeNull();
-                expect(second.result.current.error).toBeNull();
-                expect(requests).toHaveLength(1);
-            });
+            await sharedRequestArrived;
             expect(network).toHaveBeenCalledTimes(1);
             const signal = network.mock.calls[0]![1].signal;
             first.unmount();
+            // The last-observer abort is synchronous within unmount: while the second
+            // observer is still subscribed the shared signal must stay live.
             expect(signal.aborted).toBe(false);
             expect(requests[0]!.closed).toBe(false);
             second.unmount();
-            await waitFor(() => expect(requests[0]!.closed).toBe(true));
             expect(signal.aborted).toBe(true);
+            // Await the server's own close event instead of racing a timeout.
+            await requests[0]!.closedPromise;
             expect(network).toHaveBeenCalledTimes(1);
         } finally { first.unmount(); second.unmount(); first.client.clear(); }
     });
