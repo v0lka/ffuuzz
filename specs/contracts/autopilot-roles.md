@@ -109,7 +109,7 @@ mandatory fixed analysis graph is introduced.
 
 Native plan branches present `role` before `id`. Already closed tool schemas
 retain their declared property order during both host and model-caller
-compilation. The sp4rk v0.15 OpenAI adapter converts parameters back to maps;
+compilation. The sp4rk v0.18 OpenAI adapter converts parameters back to maps;
 FFUUZZ's existing transport boundary restores only their order after checking
 structural equality with the admitted, provider-sanitized schema. A changed
 constraint or tool identity is rejected. This happens before exact context
@@ -452,7 +452,7 @@ native call and is never salvaged into finish.
 
 `ready` maps to a completed step only after required postconditions and reference
 ownership are checked and the result is committed. A child's implicit text-only
-SDK completion is rejected: sp4rk v0.15.0 also treats plain `end_turn` as finished.
+SDK completion is rejected: sp4rk v0.18.0 also treats plain `end_turn` as finished.
 The strict caller's `RequireExplicitFinish` and executor receipt/trajectory
 checks enforce the child boundary. Raw reasoning/trajectory is not exposed in the UI.
 Planner's explicit finish, or its narrow host-verified pre-Start PlanPrepared

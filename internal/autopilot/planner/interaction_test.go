@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +13,50 @@ import (
 	spark "github.com/v0lka/sp4rk/llm"
 	"github.com/v0lka/sp4rk/tools"
 )
+
+// sp4rk v0.18 polls the pause checker while a host tool call is in flight. The
+// executor suppresses those mid-call polls, so a plan commitment made by a
+// still-running tool is observed only at the next step boundary and the tool
+// itself is never abandoned by a pause.
+func TestNativePausePollingWhileToolExecutesStaysAtStepBoundary(t *testing.T) {
+	req := requestFixture()
+	var inTool, committed atomic.Bool
+	var checks, midCallPolls atomic.Int32
+	req.PlanPrepared = func(context.Context) (bool, error) {
+		checks.Add(1)
+		if inTool.Load() {
+			midCallPolls.Add(1)
+		}
+		return committed.Load(), nil
+	}
+	req.Tools = []tools.Tool{readTool("propose_plan", func(context.Context, json.RawMessage) (tools.ToolResult, error) {
+		inTool.Store(true)
+		defer inTool.Store(false)
+		// Spans several watchdog ticks (250ms cadence) so the SDK polls the
+		// pause checker while this tool is still executing.
+		time.Sleep(700 * time.Millisecond)
+		committed.Store(true)
+		return tools.ToolResult{Content: `{"plan_version":1,"requires_user_start":true}`}, nil
+	})}
+	modelCalls := 0
+	req.Caller = callerFunc(func(context.Context, spark.ChatRequest) (*spark.ChatResponse, error) {
+		modelCalls++
+		return response("propose_plan", `{"page":0}`), nil
+	})
+	result, err := RunInteraction(context.Background(), req)
+	if err != nil || result.Outcome != OutcomePlanPrepared || result.Answer != "Plan prepared. Waiting for your Start." {
+		t.Fatalf("RunInteraction() = %+v, %v; want the step-boundary prepared plan", result, err)
+	}
+	if midCallPolls.Load() != 0 {
+		t.Errorf("PlanPrepared was consulted %d times while the tool was in flight; want 0", midCallPolls.Load())
+	}
+	if !committed.Load() {
+		t.Error("a mid-call pause abandoned the tool before it completed")
+	}
+	if modelCalls != 1 || checks.Load() < 2 {
+		t.Errorf("modelCalls = %d, boundary checks = %d; want 1 model call and at least 2 checks", modelCalls, checks.Load())
+	}
+}
 
 func TestNativeInteractionPreparedPlanStopsWithoutAnotherModelCall(t *testing.T) {
 	for _, limit := range []int{12, 4, 1} {

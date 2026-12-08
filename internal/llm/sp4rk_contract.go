@@ -24,7 +24,7 @@ type sdkFinalText struct {
 // JSON string escaping may expand the already bounded prompt up to sixfold.
 const maxSDKRequestBytes = 8 * maxPromptBytes
 
-// sp4rk v0.15 has no response-format or underlying SDK retry options. This
+// sp4rk v0.18 has no response-format or underlying SDK retry options. This
 // boundary preserves FFUUZZ's per-call grammar and single-exchange contract;
 // sp4rk still constructs requests and decodes the provider response.
 type sdkContractTransport struct {
@@ -83,7 +83,7 @@ func (t sdkContractTransport) exchange(req *http.Request) (*http.Response, error
 		fields["stream"] = json.RawMessage("false")
 		fields["parallel_tool_calls"] = json.RawMessage("false")
 		delete(fields, "response_format")
-		// sp4rk v0.15 does not expose tool_choice. Match the existing per-call
+		// sp4rk v0.18 does not expose tool_choice. Match the existing per-call
 		// native completion policy on the wire; auxiliary text calls keep the
 		// provider default and never inherit another call's tool requirement.
 		if policy.agent.requireFinish {

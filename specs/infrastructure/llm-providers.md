@@ -3,7 +3,7 @@
 ## Responsibility
 
 Provide optional model analysis, descriptions, grounded reports and finite
-mutation plans through `github.com/v0lka/sp4rk/llm` v0.15.0. FFUUZZ owns prompts,
+mutation plans through `github.com/v0lka/sp4rk/llm` v0.18.0. FFUUZZ owns prompts,
 evidence preparation, budgets and output validation; sp4rk supplies the shared
 LLM transport. Analysis is advisory and does not change a finding's formal
 status or severity.
@@ -245,7 +245,7 @@ untyped provider errors retain the generic preparation failure without raw data.
 ## Response formats and SDK compatibility
 
 `sp4rk_contract.go` preserves FFUUZZ's per-call output format and `max_tokens`
-dialect because sp4rk v0.15.0 does not expose all required nested SDK options.
+dialect because sp4rk v0.18.0 does not expose all required nested SDK options.
 Analysis, report plans and payload plans supply their own schemas; descriptions
 do not. `json_schema` includes the workflow's strict schema, `json_object`
 requests JSON mode, and `text` relies on prompt instructions plus the same local
@@ -416,7 +416,12 @@ finish is not a Task completion decision. The Planner adapter still rejects
 plaintext completion. Its narrow pre-Start exception uses a host-verified
 PlanPrepared result after an exact durable proposal, with native PauseChecker
 and final CAS validation; it does not synthesize a model response or relax this
-transport policy. See [ADR-006](../decisions/006-host-verified-plan-preparation.md).
+transport policy. The sp4rk v0.18 executor polls the pause checker while a
+tool call is in flight and cancels each tool's derived context when the call
+completes; FFUUZZ's checker therefore admits the native pause only at step
+boundaries (never while a host tool executes) and the prepared proof tracks
+the owning interaction context, never the short-lived tool-call context.
+See [ADR-006](../decisions/006-host-verified-plan-preparation.md).
 
 Agent responses use the same bounded transport and retry suppression as text
 workflows, through a separate per-call policy. Raw envelopes are checked before

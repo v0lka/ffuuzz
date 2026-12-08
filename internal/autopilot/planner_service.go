@@ -260,7 +260,7 @@ func (p *Planner) execute(ctx context.Context, req PlannerRequest, run *plannerR
 	}
 	if v.Document.Task.StartedAt.IsZero() {
 		mode = plannersdk.ModePlanning
-		preparation = &plannerPreparation{service: p.service, taskID: req.TaskID, turnID: turnID, claim: run.claim, goalVersion: v.Document.Task.GoalVersion}
+		preparation = &plannerPreparation{service: p.service, work: ctx, taskID: req.TaskID, turnID: turnID, claim: run.claim, goalVersion: v.Document.Task.GoalVersion}
 		planPrepared = preparation.ready
 	}
 	result, err := plannersdk.RunInteraction(ctx, plannersdk.RunRequest{Caller: model.Caller, ModelIdentity: model.ModelIdentity, ContextTokens: contextTokens, OutputTokens: model.OutputTokens, MaxSteps: p.options.MaxSteps, Mode: mode, Input: initial, Tools: p.phaseToolsPrepared(req.TaskID, turnID, run.claim, v, preparation, reporting), PlanPrepared: planPrepared, FinishAllowed: finishAllowed, Authorize: func(call context.Context, name string) error { return p.authorize(call, req.TaskID, name) }, Boundary: func(call context.Context) (string, func() error, error) {

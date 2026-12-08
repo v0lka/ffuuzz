@@ -21,7 +21,11 @@ type plannerPreparedPlan struct {
 }
 
 type plannerPreparation struct {
-	service               *TaskService
+	service *TaskService
+	// work is the owning interaction's context. It outlives the propose_plan
+	// tool call: sp4rk v0.18 cancels each tool's derived context as soon as
+	// the call completes, so a proof must never capture the tool context.
+	work                  context.Context
 	taskID, turnID, claim string
 	goalVersion           int64
 	proof                 *plannerPreparedPlan
@@ -105,7 +109,7 @@ func (p *plannerPreparation) propose(ctx context.Context, raw json.RawMessage, p
 	}
 	expectedTask := view.Document.Task
 	expectedTask.State = contract.Ready
-	proof := &plannerPreparedPlan{work: ctx, turnID: p.turnID, claim: p.claim, epoch: p.service.epoch,
+	proof := &plannerPreparedPlan{work: p.work, turnID: p.turnID, claim: p.claim, epoch: p.service.epoch,
 		decisionID: decision.ID, goalVersion: p.goalVersion, planVersion: plan.Version,
 		selectionHash: plannerSelectionHash(expectedTask), planHash: preparedPlanHash(accepted), receipt: saved}
 	if confirmed.StopRequested {

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"ffuuzz/internal/autopilot/contract"
@@ -118,12 +120,19 @@ func RunInteraction(ctx context.Context, req RunRequest) (outcome RunResult, run
 	}
 	state := &decisionState{boundary: req.Boundary, originalInput: req.Input}
 	prepared := func(call context.Context) bool {
-		if req.PlanPrepared == nil || state.err != nil || call.Err() != nil {
+		// sp4rk v0.18 polls the pause checker while a host tool call is in
+		// flight. FFUUZZ admits the native pause only at step boundaries: a
+		// mid-call pause would abandon the tool goroutine and its host
+		// validation, so it is suppressed while any tool executes.
+		if registry.inFlight.Load() > 0 {
+			return false
+		}
+		if req.PlanPrepared == nil || state.failure() != nil || call.Err() != nil {
 			return false
 		}
 		ready, err := req.PlanPrepared(call)
 		if err != nil {
-			state.err = err
+			state.fail(err)
 			return false
 		}
 		return ready
@@ -153,8 +162,8 @@ func RunInteraction(ctx context.Context, req RunRequest) (outcome RunResult, run
 	if err := ctx.Err(); err != nil {
 		return RunResult{}, executionError{err}
 	}
-	if state.err != nil {
-		return RunResult{}, executionError{state.err}
+	if state.failure() != nil {
+		return RunResult{}, executionError{state.failure()}
 	}
 	paused := result != nil && result.Status == orchestration.ExecutionStatusPaused && errors.Is(err, agent.ErrPaused)
 	partial := result != nil && result.Status == orchestration.ExecutionStatusPartial && err == nil
@@ -168,8 +177,8 @@ func RunInteraction(ctx context.Context, req RunRequest) (outcome RunResult, run
 	if err := ctx.Err(); err != nil {
 		return RunResult{}, executionError{err}
 	}
-	if state.err != nil {
-		return RunResult{}, executionError{state.err}
+	if state.failure() != nil {
+		return RunResult{}, executionError{state.failure()}
 	}
 	if planPrepared && (paused || partial) && validPreparedPlanTrajectory(result.Steps, req.MaxSteps) {
 		return RunResult{Outcome: OutcomePlanPrepared, Answer: "Plan prepared. Waiting for your Start."}, nil
@@ -221,6 +230,7 @@ func validPreparedPlanTrajectory(steps []agent.Step, maxSteps int) bool {
 type decisionState struct {
 	boundary                 func(context.Context) (string, func() error, error)
 	ack                      func() error
+	mu                       sync.Mutex
 	err                      error
 	rejectedPlans            int
 	goalVersion, planVersion int64
@@ -232,22 +242,39 @@ type decisionState struct {
 	readProgress             plannerReadProgress
 }
 
+// fail records the first terminal interaction failure. The pause checker may
+// read err while a detached tool goroutine is still finishing, so access is
+// guarded; see toolExecutor.inFlight for the boundary contract.
+func (s *decisionState) fail(err error) {
+	s.mu.Lock()
+	if s.err == nil {
+		s.err = err
+	}
+	s.mu.Unlock()
+}
+
+func (s *decisionState) failure() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
 func (s *decisionState) next(ctx context.Context) string {
-	if s.err != nil {
+	if s.failure() != nil {
 		return ""
 	}
 	message, ack, err := s.boundary(ctx)
 	if err != nil {
-		s.err = err
+		s.fail(err)
 		return ""
 	}
 	if !boundedText(message, 32<<10) || strings.TrimSpace(message) != "" && ack == nil {
-		s.err = contract.ErrInvalid
+		s.fail(contract.ErrInvalid)
 		return ""
 	}
 	message, err = s.readProgress.boundary(message)
 	if err != nil {
-		s.err = err
+		s.fail(err)
 		return ""
 	}
 	s.ack = ack
@@ -278,6 +305,10 @@ type toolExecutor struct {
 	entries   map[string]plannerTool
 	authorize func(context.Context, string) error
 	state     *decisionState
+	// inFlight counts tool calls currently executing on sp4rk's detached
+	// tool goroutines (one per Execute). The pause checker reads it to keep
+	// pause decisions at step boundaries, matching the pre-v0.18 contract.
+	inFlight atomic.Int32
 }
 
 func prepareTools(req RunRequest) (*toolExecutor, []tools.ToolDescriptor, error) {
@@ -324,50 +355,52 @@ func prepareTools(req RunRequest) (*toolExecutor, []tools.ToolDescriptor, error)
 }
 
 func (e *toolExecutor) Execute(ctx context.Context, name string, input json.RawMessage) (result tools.ToolResult, err error) {
+	e.inFlight.Add(1)
+	defer e.inFlight.Add(-1)
 	defer func() {
 		if recover() != nil {
-			e.state.err = contract.ErrInvalid
+			e.state.fail(contract.ErrInvalid)
 			result, err = tools.ToolResult{}, executionError{contract.ErrInvalid}
 		}
 	}()
 	if err := ctx.Err(); err != nil {
-		e.state.err = err
+		e.state.fail(err)
 		return tools.ToolResult{}, executionError{err}
 	}
 	entry, exists := e.entries[name]
 	if !exists || name == "finish" || entry.tool == nil {
-		e.state.err = contract.ErrPermission
+		e.state.fail(contract.ErrPermission)
 		return tools.ToolResult{}, executionError{contract.ErrPermission}
 	}
 	value, err := roles.ParseToolJSON(input)
 	if err != nil || entry.schema.Validate(value) != nil {
-		e.state.err = contract.ErrInvalid
+		e.state.fail(contract.ErrInvalid)
 		return tools.ToolResult{}, executionError{contract.ErrInvalid}
 	}
 	if err := e.authorize(ctx, name); err != nil {
-		e.state.err = err
+		e.state.fail(err)
 		return tools.ToolResult{}, executionError{err}
 	}
 	if err := ctx.Err(); err != nil {
-		e.state.err = err
+		e.state.fail(err)
 		return tools.ToolResult{}, executionError{err}
 	}
 	result, err = entry.tool.Execute(ctx, bytes.Clone(input))
 	if err != nil {
-		e.state.err = err
+		e.state.fail(err)
 		return tools.ToolResult{}, executionError{err}
 	}
 	if !boundedText(result.Content, 32<<10) {
-		e.state.err = contract.ErrLimit
+		e.state.fail(contract.ErrLimit)
 		return tools.ToolResult{}, executionError{contract.ErrLimit}
 	}
 	if err := ctx.Err(); err != nil {
-		e.state.err = err
+		e.state.fail(err)
 		return tools.ToolResult{}, executionError{err}
 	}
 	if !result.IsError && name == "get_step_result" {
 		if err := e.state.readProgress.observe(value, result.Content); err != nil {
-			e.state.err = err
+			e.state.fail(err)
 			return result, executionError{err}
 		}
 	}
@@ -379,7 +412,7 @@ func (e *toolExecutor) Execute(ctx context.Context, name string, input json.RawM
 			// Permit two corrective decisions, then end this failed interaction
 			// instead of spending the remaining model budget on rejected writes.
 			if e.state.rejectedPlans >= 3 {
-				e.state.err = contract.ErrNoProgress
+				e.state.fail(contract.ErrNoProgress)
 				return tools.ToolResult{}, executionError{contract.ErrNoProgress}
 			}
 		}
@@ -454,8 +487,8 @@ type plannerCaller struct {
 }
 
 func (c *plannerCaller) Call(ctx context.Context, request spark.ChatRequest) (*spark.ChatResponse, error) {
-	if c.state.err != nil {
-		return nil, executionError{c.state.err}
+	if c.state.failure() != nil {
+		return nil, executionError{c.state.failure()}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, executionError{err}
